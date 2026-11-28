@@ -140,7 +140,7 @@ pub async fn login(
     show: impl FnOnce(&api::LoginFlow),
 ) -> Result<Account> {
     let instance = instance.trim_end_matches('/').to_owned();
-    let client = Client::new(&instance)?;
+    let client = new_client(&instance)?;
     if let Some(why) = too_old(&client.check_version().await?) {
         return refused(why);
     }
@@ -255,7 +255,14 @@ fn keep_password(
 }
 
 pub fn client(account: &Account) -> Result<Client> {
-    Ok(Client::new(&account.instance)?.with_token(keychain::password(account)?))
+    Ok(new_client(&account.instance)?.with_token(keychain::password(account)?))
+}
+
+/// A client of `instance`'s server that names this app to it
+/// (`theca-computer/<version> (<os>; <arch>)`): the server counts its signed-in clients
+/// by kind from that, for its admin's usage statistics.
+pub fn new_client(instance: &str) -> std::result::Result<Client, theca_client::Error> {
+    Ok(Client::new(instance)?.with_user_agent("theca-computer", env!("CARGO_PKG_VERSION")))
 }
 
 /// A library as the user sees it: synced where, or offered.

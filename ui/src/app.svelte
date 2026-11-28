@@ -8,6 +8,7 @@
 	import LibrariesPage from '#lib/components/libraries.svelte';
 	import Login from '#lib/components/login.svelte';
 	import SettingsPage from '#lib/components/settings-page.svelte';
+	import StatisticsCard from '#lib/components/statistics-card.svelte';
 	import Sidebar from '#lib/components/sidebar.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
@@ -51,6 +52,9 @@
 		<Sidebar />
 		<main class="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
 			<div class="mx-auto max-w-2xl">
+				{#if status.statistics === null}
+					<StatisticsCard />
+				{/if}
 				{#if nav.page === 'libraries'}
 					<LibrariesPage {signedIn} ondone={() => (signedIn = null)} />
 				{:else if nav.page === 'activity'}

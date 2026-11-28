@@ -343,7 +343,7 @@ async fn follow(
         }
         password => password?,
     };
-    let client = Client::new(&account.instance)?.with_token(password);
+    let client = ops::new_client(&account.instance)?.with_token(password);
     // A server older than this client works with (or rolled back since the
     // login): stopped, saying to update it. Unreachable: the feed retries.
     if let Ok(version) = client.check_version().await

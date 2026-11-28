@@ -133,6 +133,10 @@ enum Command {
         /// Default: silent. Its libraries now are added with `theca add`.
         #[arg(long, value_parser = cli_new_libraries)]
         new_libraries: Option<state::NewLibraries>,
+        /// Don't ask whether to send the project a daily summary of rounded
+        /// counts (usage statistics): not to. `theca statistics on` says yes.
+        #[arg(long)]
+        no_statistics: bool,
     },
     /// The accounts on this device.
     Accounts,
@@ -272,6 +276,13 @@ enum Command {
     /// Check for a newer release, and install it (in the packages that
     /// update themselves; the others are updated by their package manager).
     Update,
+    /// Whether this computer sends the project a daily summary of rounded
+    /// counts (usage statistics, under a random id): on or off; shown, or
+    /// set. Off erases the id, and the project is asked once to forget it.
+    Statistics {
+        #[arg(value_parser = theca::stats::Choice::parse)]
+        choice: Option<theca::stats::Choice>,
+    },
     /// How this computer updates: auto (installs and restarts), ask (says
     /// so), off (never checks by itself); shown, or set.
     Updates {
@@ -365,6 +376,7 @@ async fn command(cli: Cli) -> Result<()> {
             token,
             no_keyring,
             new_libraries,
+            no_statistics,
         } => {
             let name = name.unwrap_or_else(ops::device_name);
             let account = ops::login(
@@ -399,6 +411,7 @@ async fn command(cli: Cli) -> Result<()> {
                 "Libraries new to it later: {}.",
                 new_libraries_said(account.new_libraries, account.auto_sync_limit)
             );
+            ask_statistics(&state, no_statistics)?;
             // Nothing added by the login: each chosen with `theca add` (the
             // login worked even if this list can't be had).
             match ops::libraries(&state, &account).await {
@@ -572,7 +585,17 @@ async fn command(cli: Cli) -> Result<()> {
         Command::Status => {
             #[cfg(feature = "self-update")]
             print_newer_release(&state, &manifest_url).await;
-            status(&state)?
+            status(&state)?;
+            println!("{}", statistics_said(&state)?);
+        }
+        Command::Statistics { choice } => {
+            if let Some(choice) = choice
+                && let Some(id) = theca::stats::set(&state, choice)?
+            {
+                // Once, here, before the command ends: 10 seconds at most.
+                theca::stats::erase_here(id).await;
+            }
+            println!("{}", statistics_said(&state)?);
         }
         #[cfg(feature = "self-update")]
         Command::Update => update_now(&path, &state, &manifest_url).await?,
@@ -761,6 +784,9 @@ async fn command(cli: Cli) -> Result<()> {
             let (stop, stopped) = tokio::sync::watch::channel(false);
             #[cfg(feature = "self-update")]
             let restart = keep_updated(&path, &manifest_url, stop.clone(), stopped.clone());
+            // The usage report: not gated by self-update, and sent only from a process that
+            // runs an engine, as this does.
+            tokio::spawn(theca::stats::keep_reporting(path.clone(), stopped.clone()));
             tokio::spawn(async move {
                 stop_signal().await;
                 let _ = stop.send(true);
@@ -849,6 +875,9 @@ fn service_body(
     let restart = keep_updated(&path, manifest_url, stopper, stopped.clone());
     #[cfg(not(feature = "self-update"))]
     let _ = (manifest_url, stopper);
+    // The usage report (it says it is run by a service).
+    theca::stats::set_service();
+    runtime.spawn(theca::stats::keep_reporting(path.clone(), stopped.clone()));
     let ran = runtime.block_on(engine::run(path, Handle::default(), stopped));
     drop(lock);
     if let Err(e) = ran {
@@ -871,7 +900,7 @@ fn service_body(
 #[cfg(feature = "self-update")]
 async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let Some(release) = update::check(manifest_url).await? else {
+    let Some(release) = update::check(state, manifest_url).await? else {
         println!("Theca {current} is the latest.");
         return Ok(());
     };
@@ -919,6 +948,39 @@ async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -
     Ok(())
 }
 
+/// `theca statistics`'s answer, and `theca status`'s last line.
+fn statistics_said(state: &State) -> Result<String> {
+    Ok(match theca::stats::choice(state)? {
+        None => "Usage statistics: not asked yet, so off (theca statistics on|off)".to_owned(),
+        Some(theca::stats::Choice::Off) => "Usage statistics: off".to_owned(),
+        Some(theca::stats::Choice::On) => match theca::stats::installation_id(state)? {
+            Some(id) => format!("Usage statistics: on, as installation {id}"),
+            None => "Usage statistics: on".to_owned(),
+        },
+    })
+}
+
+/// The question at the end of `theca login`, once: asked on a terminal, answered off
+/// without one and with `--no-statistics` (no answer is no).
+fn ask_statistics(state: &State, no_statistics: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    let asked = theca::stats::settle(
+        state,
+        no_statistics,
+        interactive,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+    )?;
+    if let Some(choice) = asked {
+        println!(
+            "Usage statistics: {} (theca statistics on|off changes it).",
+            choice.as_str()
+        );
+    }
+    Ok(())
+}
+
 /// `theca status`'s first line, a newer release (not stored: asked now,
 /// unless updates are `off`).
 #[cfg(feature = "self-update")]
@@ -927,7 +989,7 @@ async fn print_newer_release(state: &State, manifest_url: &str) {
         return;
     }
     // A status answers at once: a manifest slow to come is no news.
-    let check = update::check(manifest_url);
+    let check = update::check(state, manifest_url);
     let Ok(checked) = tokio::time::timeout(std::time::Duration::from_secs(3), check).await else {
         return tracing::info!("no update check: the manifest took more than 3 s");
     };

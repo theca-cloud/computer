@@ -21,7 +21,7 @@ esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cargo build --release --target-dir target/cli-pkg
+THECA_PACKAGE=cli cargo build --release --target-dir target/cli-pkg
 # apt's Signed-By wants the binary keyring.
 gpg --batch --dearmor <ci/packages.asc >target/cli-pkg/theca.gpg
 curl -fsSL --retry 3 -o "$tmp/nfpm.tar.gz" \

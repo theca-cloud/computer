@@ -9,7 +9,8 @@
 # 10 s: a `theca run` refused because the app holds the state (exit 1) starts
 # by itself once the app closes, and systemd's burst limit (5 in 10 s) never
 # trips. A signed-out account doesn't end `theca run`, so no exit code needs
-# special care.
+# special care. THECA_SERVICE=1 tells the usage statistics, if the user turned them on,
+# that this is a service and not a terminal.
 [Unit]
 Description=Theca, keeping %i's folders identical to their libraries
 Documentation=https://theca.rs/computer
@@ -19,6 +20,7 @@ Wants=network-online.target
 [Service]
 User=%i
 ExecStart=/usr/bin/theca run
+Environment=THECA_SERVICE=1
 Restart=on-failure
 RestartSec=10
 

@@ -141,6 +141,7 @@ pub fn run(
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            set_statistics,
             libraries,
             first_step,
             proposed_folder,
@@ -192,6 +193,11 @@ pub fn run(
             let handle = app.handle().clone();
             #[cfg(feature = "self-update")]
             keep_updated(&handle, stopped.clone());
+            // The usage report: not gated by self-update, from the process that runs the engine.
+            tauri::async_runtime::spawn(crate::stats::keep_reporting(
+                state_path.clone(),
+                stopped.clone(),
+            ));
             let running = tauri::async_runtime::spawn(async move {
                 if let Err(e) = engine::run(state_path, engine, stopped).await {
                     tracing::error!("the engine stopped: {e}");
@@ -414,7 +420,7 @@ fn update_now(app: &AppHandle, manifest_url: Option<String>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let url = manifest_url.unwrap_or_else(|| app.state::<App>().manifest_url.clone());
-        let release = match update::check(&url).await {
+        let release = match update::check(&state(&app), &url).await {
             Ok(Some(release)) => release,
             Ok(None) => return,
             Err(e) => return tracing::warn!("theca update: {e}"),
@@ -568,7 +574,10 @@ async fn check_updates(app: AppHandle) -> Answer<Updates> {
     #[cfg(feature = "self-update")]
     {
         let url = app.state::<App>().manifest_url.clone();
-        match crate::update::check(&url).await.map_err(err)? {
+        match crate::update::check(&state(&app), &url)
+            .await
+            .map_err(err)?
+        {
             Some(manifest) => offer(&app, &manifest, None),
             None => {
                 app.state::<App>().offered.lock().expect("offered").take();
@@ -1176,6 +1185,10 @@ struct Status {
     notices: Vec<NoticeView>,
     /// Per account (its ID, a string as a JSON key), the libraries offered.
     offered: std::collections::HashMap<i64, Vec<crate::state::Offer>>,
+    /// The usage statistics: `on`, `off`, or none (the question isn't answered yet).
+    statistics: Option<&'static str>,
+    /// This installation's id at the collector, while they are on.
+    installation_id: Option<String>,
 }
 
 #[tauri::command]
@@ -1230,7 +1243,28 @@ fn status(app: AppHandle) -> Answer<Status> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        statistics: crate::stats::choice(&state)
+            .map_err(err)?
+            .map(crate::stats::Choice::as_str),
+        installation_id: crate::stats::installation_id(&state)
+            .map_err(err)?
+            .map(|id| id.to_string()),
     })
+}
+
+/// The usage statistics, on or off: off erases the id here, and the collector is asked once
+/// to forget it (in the background: the window doesn't wait for it).
+#[tauri::command]
+fn set_statistics(app: AppHandle, on: bool) -> Answer<()> {
+    let choice = if on {
+        crate::stats::Choice::On
+    } else {
+        crate::stats::Choice::Off
+    };
+    if let Some(id) = crate::stats::set(&state(&app), choice).map_err(err)? {
+        tauri::async_runtime::spawn(crate::stats::erase_here(id));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

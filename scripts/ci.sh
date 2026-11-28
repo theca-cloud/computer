@@ -20,6 +20,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# theca-stats (the collector the update tests run, a dev-dependency) checks its queries
+# when it compiles: against its own committed data, never against a database (ours has
+# none of its tables).
+export SQLX_OFFLINE=true
+
 step=${1:-all}
 filter=${2:-}
 case "$step" in

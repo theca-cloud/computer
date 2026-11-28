@@ -5,6 +5,7 @@
 	import { invoke } from '@tauri-apps/api/core';
 	import DriveSettings from '#lib/components/drive-settings.svelte';
 	import LogsSettings from '#lib/components/logs-settings.svelte';
+	import StatisticsSettings from '#lib/components/statistics-settings.svelte';
 	import UpdatesSettings from '#lib/components/updates-settings.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -33,6 +34,8 @@
 	<LogsSettings />
 	<Separator />
 	<UpdatesSettings />
+	<Separator />
+	<StatisticsSettings />
 	<Separator />
 	<div class="flex items-center gap-2">
 		<Switch id="autostart" checked={autostart} onCheckedChange={setAutostart} />

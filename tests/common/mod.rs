@@ -737,6 +737,16 @@ impl World {
     /// A device logged in, its app password in its state (a child `theca`
     /// runs on it), no library added yet: its folder, state and account.
     pub async fn logged_in(&self, name: &str) -> (tempfile::TempDir, PathBuf, Account) {
+        let (dir, state_path, account) = self.logged_in_unasked(name).await;
+        // The usage statistics' question answered no, as a script's login does: the window
+        // doesn't show its card to the tests that aren't about it.
+        let state = State::open(&state_path).unwrap();
+        theca::stats::set(&state, theca::stats::Choice::Off).unwrap();
+        (dir, state_path, account)
+    }
+
+    /// `logged_in`, the usage statistics' question left unanswered (a first sign-in).
+    pub async fn logged_in_unasked(&self, name: &str) -> (tempfile::TempDir, PathBuf, Account) {
         let created = self
             .admin
             .create_app_password(&api::CreateAppPassword {
@@ -1300,4 +1310,186 @@ pub fn serve(
         }
     });
     (base, requests)
+}
+
+// The real collector (sprint Usage statistics), in the test's process: Linux only, as its crate is.
+#[cfg(target_os = "linux")]
+mod collector_harness {
+    use super::*;
+    use sqlx::{Connection, Executor};
+
+    /// Any argon2id hash: the dashboard's password, which these tests never use.
+    const ADMIN_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$pUgxOvyO4RZxdrziRpnRkQ$WWJyIXtVo7q4FxSsaCjCTx+Uo2SXZO8hR5ysPAmTEEQ";
+
+    /// The real collector, in this process, on a database of its own (its crate, pinned
+    /// to a release): what a client asks is counted there, and its answer to a computer's
+    /// check is a redirect to `manifest`.
+    pub struct Collector {
+        pub url: String,
+        pub db: sqlx::PgPool,
+        database: String,
+        task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Collector {
+        pub async fn start(manifest: &str) -> Collector {
+            // The health check below builds a client, which needs a TLS provider installed.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            dotenvy::from_path(Path::new(env!("CARGO_MANIFEST_DIR")).join(".env")).ok();
+            let base = std::env::var("DATABASE_URL").expect("DATABASE_URL: run scripts/dev.sh");
+            let database = format!("computer_stats_{}", uuid::Uuid::now_v7().simple());
+            let mut admin = sqlx::PgConnection::connect(&base).await.unwrap();
+            let create = format!("CREATE DATABASE {database}");
+            admin.execute(sqlx::AssertSqlSafe(create)).await.unwrap();
+            let database_url = format!("{}/{database}", base.rsplit_once('/').unwrap().0);
+            let dir = tempfile::tempdir().unwrap();
+            let hash = dir.path().join("admin-hash");
+            std::fs::write(&hash, ADMIN_HASH).unwrap();
+            let port = free_port();
+            // The CE's tags, which it reads at its start: none.
+            let (tags, _) = serve(|_| std::collections::HashMap::from([("/tags", b"[]".to_vec())]));
+            let config = theca_stats::Config::from_lookup(|name| match name {
+                "DATABASE_URL" => Some(database_url.clone()),
+                "LISTEN_ADDR" => Some(format!("127.0.0.1:{port}")),
+                "ADMIN_PASSWORD_FILE" => Some(hash.display().to_string()),
+                "COMPUTER_MANIFEST_URL" => Some(manifest.to_owned()),
+                "CE_TAGS_URL" => Some(format!("{tags}/tags")),
+                _ => None,
+            })
+            .unwrap();
+            let task = tokio::spawn(async move {
+                if let Err(e) = theca_stats::run(config).await {
+                    eprintln!("the collector stopped: {e}");
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}");
+            let mut up = false;
+            for _ in 0..200 {
+                if reqwest::get(format!("{url}/health"))
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    up = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(up, "the collector didn't answer on {url}");
+            let db = sqlx::PgPool::connect(&database_url).await.unwrap();
+            Collector {
+                url,
+                db,
+                database,
+                task,
+                _dir: dir,
+            }
+        }
+
+        pub async fn rows(&self, sql: &'static str) -> i64 {
+            sqlx::query_scalar(sql).fetch_one(&self.db).await.unwrap()
+        }
+
+        /// Ends it; its database is dropped (as when a test panics before this).
+        pub async fn stop(self) {
+            self.db.close().await;
+        }
+    }
+
+    impl Drop for Collector {
+        /// A test that panics leaves no database behind: it is dropped here, on a thread of
+        /// its own (a test's runtime may already be shutting down).
+        fn drop(&mut self) {
+            self.task.abort();
+            let database = self.database.clone();
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async {
+                    let Ok(base) = std::env::var("DATABASE_URL") else {
+                        return;
+                    };
+                    let Ok(mut admin) = sqlx::PgConnection::connect(&base).await else {
+                        return;
+                    };
+                    let drop = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+                    let _ = admin.execute(sqlx::AssertSqlSafe(drop)).await;
+                });
+            })
+            .join();
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // only the tests that run it use it
+pub use collector_harness::Collector;
+
+/// A server on a free port answering every request with `response`, raw, and the count of
+/// requests it got.
+#[allow(dead_code)] // only the tests that use it
+pub fn answering(
+    response: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = requests.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (base, requests)
+}
+
+/// An address nothing listens on.
+#[allow(dead_code)] // only the tests that use it
+pub fn nothing_listens() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// A server on a free port that takes each request and answers it after `delay`, with
+/// `response`, raw; the request lines it got, in order.
+#[allow(dead_code)] // only the tests that use it
+pub fn slow(
+    delay: std::time::Duration,
+    response: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let recorded = recorded.clone();
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                recorded.lock().unwrap().push(first.trim().to_owned());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    (base, seen)
 }

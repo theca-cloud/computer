@@ -58,8 +58,8 @@ tauri-plugin-opener = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 # core's release, from its public mirror (as CE builds it): no credentials
 # anywhere. Working against an unreleased core: CLAUDE.md.
-theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.6.2" }
-theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.6.2" }
+theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.7.0" }
+theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.7.0" }
 theca-fileprovider = { version = "1.1.0", path = "fileprovider" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "fs", "time", "signal", "sync"] }
@@ -70,6 +70,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.0", features = ["v4", "v7", "serde"] }
 # The app updated on macOS and Windows (with `self-update`; ADR 0006).
 tauri-plugin-updater = { version = "2.14.1", optional = true }
+os_info = { version = "3.15.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
@@ -114,6 +115,12 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 proptest = "1.12.0"
 # Test updates signed with a key of the test's own.
 minisign = "0.10.0"
+
+# The real collector, in the test's process, as core's tests run it (its public mirror,
+# at a release tag: a repository depends on another through its releases). Linux only:
+# the macOS and Windows runners test the fallback alone.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+theca-stats = { git = "https://github.com/theca-cloud/stats", tag = "0.1.0" }
 
 [features]
 # The app: the window, the tray (ADR 0004). Without it, the CLI and daemon,
