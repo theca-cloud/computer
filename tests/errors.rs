@@ -404,24 +404,27 @@ fn an_answer_given_elsewhere_counts_in_a_running_process() {
 /// reports (or not) to the DSN it is given, and panics.
 fn panic_as_the_child(state: &str, dsn: &str) -> ! {
     /// Says, when the unwinding has ended (it is declared first: dropped last, after the
-    /// reporting guard), how long it took since the panic began, which timeouts decide and
-    /// a loaded machine's scheduling hardly does.
+    /// reporting guard), how long it took since the SDK's panic hook ended: what the guard
+    /// adds, which timeouts decide and a loaded machine's scheduling hardly does.
     struct Unwound;
-    static PANIC_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static HOOK_END: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     impl Drop for Unwound {
         fn drop(&mut self) {
-            if let Some(at) = PANIC_AT.get() {
+            if let Some(at) = HOOK_END.get() {
                 eprintln!("UNWOUND_MS={}", at.elapsed().as_millis());
             }
         }
     }
     let _unwound = Unwound;
     let _reporting = errors::init(Path::new(state), Some(dsn).filter(|dsn| !dsn.is_empty()));
-    // Around the hook the SDK installed: the clock starts when the panic does
+    // Around the hook the SDK installed: says how long it took (its event, its flush), and
+    // starts the clock of what comes after
     let sdk = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = PANIC_AT.set(Instant::now());
+        let started = Instant::now();
         sdk(info);
+        eprintln!("HOOK_MS={}", started.elapsed().as_millis());
+        let _ = HOOK_END.set(Instant::now());
     }));
     failure("about to panic");
     panic!("a panic of the child process");
@@ -455,7 +458,7 @@ fn a_panic_delays_the_exit_by_two_seconds_at_most() {
     let dsn = format!("http://0123456789abcdef0123456789abcdef@{address}/1");
 
     // The child's own measure: milliseconds from its panic to the end of its unwinding
-    let child = |dsn: &str| -> u64 {
+    let child = |dsn: &str| -> (u64, u64) {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "a_panic_delays_the_exit_by_two_seconds_at_most"])
             .env("THECA_TEST_PANIC_STATE", &path)
@@ -469,12 +472,15 @@ fn a_panic_delays_the_exit_by_two_seconds_at_most() {
             "the child panicked for another reason: {out:?}"
         );
         // The harness prints what a failing test wrote, on its stdout
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix("UNWOUND_MS="))
-            .unwrap_or_else(|| panic!("the child never said how long it took: {out:?}"))
-            .parse()
-            .unwrap()
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let ms = |key: &str| -> u64 {
+            said.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("the child never said {key}: {out:?}"))
+                .parse()
+                .unwrap()
+        };
+        (ms("HOOK_MS="), ms("UNWOUND_MS="))
     };
     let without = child("");
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -484,17 +490,18 @@ fn a_panic_delays_the_exit_by_two_seconds_at_most() {
         connections.load(std::sync::atomic::Ordering::SeqCst) >= 1,
         "the child never reached the tracker"
     );
-    eprintln!("unwound in {with} ms, {without} ms without the reports");
-    // The hook's flush waits two seconds, and a debug build takes up to a second more to make
-    // the event (its backtrace, tried: 2.7 s in all, 3.2 on a loaded machine); the guard waits no
-    // more (it would be four seconds on top, tried)
+    let ((hook, after), (_, after_without)) = (with, without);
+    eprintln!("the hook took {hook} ms, then {after} ms ({after_without} ms without the reports)");
+    // The hook waited for the tracker (its flush: two seconds, after the event, which a debug
+    // build takes one to two seconds to make: no bound on the whole)...
     assert!(
-        with < without + 3800,
-        "the crash took {with} ms to unwind, {without} ms without the reports"
+        hook >= 1500,
+        "the hook never waited for the tracker: {hook} ms"
     );
+    // ...and the guard adds nothing to it (it would add two seconds, tried)
     assert!(
-        with >= 1500,
-        "the hook never waited for the tracker: {with} ms"
+        after < after_without + 1000,
+        "the unwinding took {after} ms after the hook, {after_without} ms without the reports"
     );
 }
 
