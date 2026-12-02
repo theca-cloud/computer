@@ -142,6 +142,7 @@ pub fn run(
         .invoke_handler(tauri::generate_handler![
             status,
             set_statistics,
+            set_error_reports,
             libraries,
             first_step,
             proposed_folder,
@@ -251,7 +252,8 @@ pub fn run(
             #[cfg(feature = "self-update")]
             match app.state::<App>().restart.lock().expect("restart").take() {
                 Some(Restart::Exec(installed)) => {
-                    tracing::error!("the update didn't start: {}", installed.restart());
+                    // The system's refusal: a warning, not an error report
+                    tracing::warn!("the update didn't start: {}", installed.restart());
                 }
                 Some(Restart::Tauri) => tauri::process::restart(&app.env()),
                 None => {}
@@ -687,7 +689,8 @@ fn open_window(app: &AppHandle) {
     let window = match window {
         Ok(window) => window,
         Err(e) => {
-            tracing::error!("the window: {e}");
+            // No display or no web view: the computer's, not a bug of ours
+            tracing::warn!("the window: {e}");
             return;
         }
     };
@@ -1189,6 +1192,10 @@ struct Status {
     statistics: Option<&'static str>,
     /// This installation's id at the collector, while they are on.
     installation_id: Option<String>,
+    /// The error reports: `on`, `off`, or none (the question isn't answered yet).
+    error_reports: Option<&'static str>,
+    /// The id the error reports carry, while they are on.
+    error_id: Option<String>,
 }
 
 #[tauri::command]
@@ -1249,19 +1256,26 @@ fn status(app: AppHandle) -> Answer<Status> {
         installation_id: crate::stats::installation_id(&state)
             .map_err(err)?
             .map(|id| id.to_string()),
+        error_reports: crate::errors::choice(&state)
+            .map_err(err)?
+            .map(crate::errors::Choice::as_str),
+        error_id: crate::errors::error_id(&state)
+            .map_err(err)?
+            .map(|id| id.to_string()),
     })
+}
+
+/// The error reports, on or off: off erases the id, and nothing leaves from then on.
+#[tauri::command]
+fn set_error_reports(app: AppHandle, on: bool) -> Answer<()> {
+    crate::errors::set(&state(&app), on.into()).map_err(err)
 }
 
 /// The usage statistics, on or off: off erases the id here, and the collector is asked once
 /// to forget it (in the background: the window doesn't wait for it).
 #[tauri::command]
 fn set_statistics(app: AppHandle, on: bool) -> Answer<()> {
-    let choice = if on {
-        crate::stats::Choice::On
-    } else {
-        crate::stats::Choice::Off
-    };
-    if let Some(id) = crate::stats::set(&state(&app), choice).map_err(err)? {
+    if let Some(id) = crate::stats::set(&state(&app), on.into()).map_err(err)? {
         tauri::async_runtime::spawn(crate::stats::erase_here(id));
     }
     Ok(())

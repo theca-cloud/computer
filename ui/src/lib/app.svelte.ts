@@ -65,6 +65,10 @@ export type Status = {
 	statistics: 'on' | 'off' | null;
 	/** This installation's id at the collector, while they are on. */
 	installation_id: string | null;
+	/** The error reports: `on`, `off`, or none (the question isn't answered yet). */
+	error_reports: 'on' | 'off' | null;
+	/** The id the error reports carry, while they are on. */
+	error_id: string | null;
 };
 
 /** A library the account sees and doesn't sync (an `offered` update). */

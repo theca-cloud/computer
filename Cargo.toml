@@ -49,6 +49,8 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 # The server's version against the oldest this client works with.
 semver = "1.0.28"
+# Error reports (wiki: Statistics and error reports): the features core uses, on our ring provider.
+sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls-no-provider", "tracing"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
@@ -58,8 +60,8 @@ tauri-plugin-opener = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 # core's release, from its public mirror (as CE builds it): no credentials
 # anywhere. Working against an unreleased core: CLAUDE.md.
-theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.7.0" }
-theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.7.0" }
+theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.8.0" }
+theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.8.0" }
 theca-fileprovider = { version = "1.1.0", path = "fileprovider" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "fs", "time", "signal", "sync"] }
@@ -113,6 +115,8 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 fantoccini = { version = "0.22", default-features = false }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 proptest = "1.12.0"
+# The SDK's in-memory transport: what an event holds, without a tracker.
+sentry = { version = "0.49.6", default-features = false, features = ["test"] }
 # Test updates signed with a key of the test's own.
 minisign = "0.10.0"
 
@@ -120,7 +124,7 @@ minisign = "0.10.0"
 # at a release tag: a repository depends on another through its releases). Linux only:
 # the macOS and Windows runners test the fallback alone.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-theca-stats = { git = "https://github.com/theca-cloud/stats", tag = "0.1.0" }
+theca-stats = { git = "https://github.com/theca-cloud/stats", tag = "0.1.1" }
 
 [features]
 # The app: the window, the tray (ADR 0004). Without it, the CLI and daemon,

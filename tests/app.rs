@@ -1322,6 +1322,8 @@ async fn the_statistics_card_asks_once() {
     let w = world().await;
     let (_dir, state_path, _account) = w.logged_in_unasked("app").await;
     let state = theca::state::State::open(&state_path).unwrap();
+    // This one is about the statistics' line: the error reports' is answered
+    theca::errors::set(&state, theca::errors::Choice::Off).unwrap();
     assert_eq!(theca::stats::choice(&state).unwrap(), None);
 
     let (driver, client) = app(&state_path).await;
@@ -1331,7 +1333,7 @@ async fn the_statistics_card_asks_once() {
     shown(&client, "What is sent").await;
     clicked(
         &client,
-        "//div[@id='statistics-card']//button[normalize-space()=\"Don't send\"]",
+        "//div[@id='statistics-question']//button[normalize-space()=\"Don't send\"]",
     )
     .await;
     eventually("the answer written", || async {
@@ -1382,6 +1384,7 @@ async fn the_statistics_card_stays_until_answered_and_send_turns_them_on() {
     let w = world().await;
     let (_dir, state_path, _account) = w.logged_in_unasked("app").await;
     let state = theca::state::State::open(&state_path).unwrap();
+    theca::errors::set(&state, theca::errors::Choice::Off).unwrap();
     let dead = common::nothing_listens();
     let args = state_path.to_string_lossy().into_owned();
     let start = || async {
@@ -1407,7 +1410,7 @@ async fn the_statistics_card_stays_until_answered_and_send_turns_them_on() {
     shown(&client, "Help improve Theca").await;
     clicked(
         &client,
-        "//div[@id='statistics-card']//button[normalize-space()='Send']",
+        "//div[@id='statistics-question']//button[normalize-space()='Send']",
     )
     .await;
     eventually("the answer written", || async {
@@ -1424,6 +1427,154 @@ async fn the_statistics_card_stays_until_answered_and_send_turns_them_on() {
     go(&client, "settings").await;
     shown(&client, &id.to_string()).await;
     client.close().await.unwrap();
+}
+
+/// The error reports' question, in the window, is a line of the same card, answered on its own:
+/// both lines at a first sign-in, each gone once answered, the card with the last; "Send" makes
+/// the id Settings shows, and its switch turns them off and on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_card_asks_the_two_questions_each_on_its_own() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in_unasked("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+
+    let (driver, client) = app(&state_path).await;
+    shown(&client, "Help improve Theca").await;
+    // Two lines, each with its own equal buttons
+    for line in ["statistics-question", "error-reports-question"] {
+        client.find(Locator::Id(line)).await.unwrap();
+    }
+    clicked(
+        &client,
+        "//div[@id='error-reports-question']//button[normalize-space()='Send']",
+    )
+    .await;
+    eventually("the error reports turned on", || async {
+        theca::errors::choice(&state).unwrap() == Some(theca::errors::Choice::On)
+    })
+    .await;
+    let id = theca::errors::error_id(&state)
+        .unwrap()
+        .expect("an error id");
+    // Only the statistics' line is left, the card with it, and the statistics are unanswered
+    eventually("the error reports' line gone", || async {
+        client
+            .find(Locator::Id("error-reports-question"))
+            .await
+            .is_err()
+    })
+    .await;
+    client
+        .find(Locator::Id("statistics-question"))
+        .await
+        .unwrap();
+    assert_eq!(theca::stats::choice(&state).unwrap(), None);
+    clicked(
+        &client,
+        "//div[@id='statistics-question']//button[normalize-space()=\"Don't send\"]",
+    )
+    .await;
+    eventually("the card gone", || async {
+        client.find(Locator::Id("statistics-card")).await.is_err()
+    })
+    .await;
+
+    // Settings: the switch is on and shows the id; off erases it, on again makes another
+    go(&client, "settings").await;
+    shown(&client, &id.to_string()).await;
+    let switch = client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Id("error-reports"))
+        .await
+        .unwrap();
+    assert_eq!(
+        switch.attr("aria-checked").await.unwrap().as_deref(),
+        Some("true")
+    );
+    switch.click().await.unwrap();
+    eventually("the switch turning them off", || async {
+        theca::errors::choice(&state).unwrap() == Some(theca::errors::Choice::Off)
+    })
+    .await;
+    assert_eq!(theca::errors::error_id(&state).unwrap(), None);
+    // The page re-renders after each answer: the switch is found again, off, before it is clicked
+    eventually("the switch off", || async {
+        match client.find(Locator::Id("error-reports")).await {
+            Ok(switch) => switch.attr("aria-checked").await.unwrap().as_deref() == Some("false"),
+            Err(_) => false,
+        }
+    })
+    .await;
+    let switch = client.find(Locator::Id("error-reports")).await.unwrap();
+    switch.click().await.unwrap();
+    eventually("the switch turning them on again", || async {
+        theca::errors::choice(&state).unwrap() == Some(theca::errors::Choice::On)
+    })
+    .await;
+    assert_ne!(theca::errors::error_id(&state).unwrap(), Some(id));
+    client.close().await.unwrap();
+    drop(driver);
+}
+
+/// The card isn't an answer to either question: the window shown at a first sign-in and closed
+/// without a click leaves both unset, with no id, and the card is still there at the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_card_answers_neither_question() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in_unasked("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+
+    let (driver, client) = app(&state_path).await;
+    shown(&client, "Help improve Theca").await;
+    client.close().await.unwrap();
+    drop(driver);
+    assert_eq!(theca::stats::choice(&state).unwrap(), None);
+    assert_eq!(theca::stats::installation_id(&state).unwrap(), None);
+    assert_eq!(theca::errors::choice(&state).unwrap(), None);
+    assert_eq!(theca::errors::error_id(&state).unwrap(), None);
+
+    let (_driver, client) = app(&state_path).await;
+    shown(&client, "Help improve Theca").await;
+    for line in ["statistics-question", "error-reports-question"] {
+        client.find(Locator::Id(line)).await.unwrap();
+    }
+    client.close().await.unwrap();
+}
+
+/// An app whose statistics were answered by an earlier release, with the error reports not:
+/// the card is there with the new line alone. Closed without an answer, it sends nothing and
+/// has no id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_answered_the_statistics_is_asked_the_error_reports_alone() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in_unasked("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    theca::stats::set(&state, theca::stats::Choice::Off).unwrap();
+
+    let (driver, client) = app(&state_path).await;
+    shown(&client, "Help improve Theca").await;
+    client
+        .find(Locator::Id("error-reports-question"))
+        .await
+        .unwrap();
+    assert!(
+        client
+            .find(Locator::Id("statistics-question"))
+            .await
+            .is_err()
+    );
+    client.close().await.unwrap();
+    drop(driver);
+    assert_eq!(
+        theca::errors::choice(&state).unwrap(),
+        None,
+        "closing is no answer"
+    );
+    assert_eq!(theca::errors::error_id(&state).unwrap(), None);
 }
 
 /// The window runs an engine, so it reports, at its start, while the statistics are on.

@@ -738,14 +738,16 @@ impl World {
     /// runs on it), no library added yet: its folder, state and account.
     pub async fn logged_in(&self, name: &str) -> (tempfile::TempDir, PathBuf, Account) {
         let (dir, state_path, account) = self.logged_in_unasked(name).await;
-        // The usage statistics' question answered no, as a script's login does: the window
-        // doesn't show its card to the tests that aren't about it.
+        // The usage statistics' and the error reports' questions answered no, as a script's
+        // login does: the window doesn't show its card to the tests that aren't about it.
         let state = State::open(&state_path).unwrap();
         theca::stats::set(&state, theca::stats::Choice::Off).unwrap();
+        theca::errors::set(&state, theca::errors::Choice::Off).unwrap();
         (dir, state_path, account)
     }
 
-    /// `logged_in`, the usage statistics' question left unanswered (a first sign-in).
+    /// `logged_in`, the usage statistics' and the error reports' questions left unanswered (a
+    /// first sign-in).
     pub async fn logged_in_unasked(&self, name: &str) -> (tempfile::TempDir, PathBuf, Account) {
         let created = self
             .admin

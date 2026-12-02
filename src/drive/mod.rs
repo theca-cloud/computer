@@ -287,7 +287,8 @@ pub fn finish_removals(state: &State) {
                 tracing::info!(journal = %path.display(), moved, "a drive's removal finished")
             }
             Err(e) => {
-                tracing::error!(journal = %path.display(), "a drive's removal not finished: {e}")
+                // The disk's: a warning, not an error report
+                tracing::warn!(journal = %path.display(), "a drive's removal not finished: {e}")
             }
         }
     }

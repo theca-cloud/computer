@@ -21,3 +21,32 @@ services:
       interval: 2s
       timeout: 2s
       retries: 15
+
+  # The error tracker the error reports are tried against: a real GlitchTip, one process, no
+  # Valkey, its own database `glitchtip` in the Postgres above (scripts/dev.sh makes it, and
+  # scripts/glitchtip.sh the tests' account). http://localhost:$GLITCHTIP_PORT.
+  glitchtip:
+    image: glitchtip/glitchtip:7.0.0
+    environment:
+      DATABASE_URL: postgres://theca:${POSTGRES_PASSWORD}@postgres:5432/glitchtip
+      SECRET_KEY: dev-only-a-key-that-protects-nothing
+      # What it writes into a project's DSN: the address the tests reach it at
+      GLITCHTIP_DOMAIN: http://localhost:${GLITCHTIP_PORT:-8000}
+      DEFAULT_FROM_EMAIL: glitchtip@localhost
+      EMAIL_URL: consolemail://
+      # Empty, not unset: without a Valkey it would look for a host `valkey` and never answer
+      VALKEY_URL: ""
+      # scripts/glitchtip.sh makes the tests' account and organization through the API
+      ENABLE_USER_REGISTRATION: "true"
+      ENABLE_ORGANIZATION_CREATION: "true"
+    ports:
+      - 127.0.0.1:${GLITCHTIP_PORT:-8000}:8000
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s

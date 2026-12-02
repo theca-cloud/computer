@@ -27,6 +27,13 @@ pub enum Choice {
     Off,
 }
 
+impl From<bool> for Choice {
+    /// A switch: on is yes.
+    fn from(on: bool) -> Choice {
+        if on { Choice::On } else { Choice::Off }
+    }
+}
+
 impl Choice {
     pub fn as_str(self) -> &'static str {
         match self {

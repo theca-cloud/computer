@@ -52,7 +52,7 @@
 		<Sidebar />
 		<main class="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
 			<div class="mx-auto max-w-2xl">
-				{#if status.statistics === null}
+				{#if status.statistics === null || status.error_reports === null}
 					<StatisticsCard />
 				{/if}
 				{#if nav.page === 'libraries'}

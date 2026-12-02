@@ -144,10 +144,18 @@ pub async fn run(
                 tokio::spawn(
                     async move {
                         if let Err(e) = follow(&path, account.id, handle, shutdown).await {
-                            tracing::error!(
-                                account = account.id,
-                                "the account's engine stopped: {e}"
-                            );
+                            // A server too old is its operator's to update, not our bug
+                            if matches!(e, EngineError::Server(_)) {
+                                tracing::warn!(
+                                    account = account.id,
+                                    "the account's engine stopped: {e}"
+                                );
+                            } else {
+                                tracing::error!(
+                                    account = account.id,
+                                    "the account's engine stopped: {e}"
+                                );
+                            }
                             let _ = stopped(&path, account.id, &e);
                         }
                     }
@@ -1088,8 +1096,9 @@ impl Follower {
         self.stopped_at.insert(p.id, local::root_id(&p.path));
         if p.stop.as_ref() != Some(&stop) {
             let why = stop.reason();
-            // Headless, the log is where it shows.
-            tracing::error!(pair = p.id, path = %p.path.display(), "stopped syncing: {why}");
+            // Headless, the log is where it shows. What stops a pair is its folder or its
+            // library (gone, unreadable, renamed): the user's, not an error report.
+            tracing::warn!(pair = p.id, path = %p.path.display(), "stopped syncing: {why}");
             self.state.set_stopped(p.id, Some(&stop))?;
             self.state
                 .set_activity(p.id, &format!("stopped: {why}"), false)?;

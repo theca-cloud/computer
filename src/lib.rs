@@ -5,6 +5,7 @@
 pub mod autostart;
 pub mod drive;
 pub mod engine;
+pub mod errors;
 pub mod exec;
 #[cfg(feature = "gui")]
 pub mod gui;

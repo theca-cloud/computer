@@ -149,6 +149,13 @@ if [ "$step" = all ] || [ "$step" = test ]; then
     # The engines' debug lines, each device's named: printed for a failed test
     # only (captured), so a failure seen once on CI says what happened.
     export RUST_LOG="${RUST_LOG:-theca=debug}"
+    # The error reports' tests run against a real GlitchTip: in CI its URL is in the
+    # environment and its test account and token are made here, once it answers; locally
+    # .env has both (scripts/dev.sh). Without either, those tests skip (tests/errors.rs).
+    if [ -n "${GLITCHTIP_URL:-}" ]; then
+        GLITCHTIP_TOKEN=$(scripts/glitchtip.sh) || exit 1
+        export GLITCHTIP_TOKEN
+    fi
     server
     # The crash tests' named points (tests/crash.rs) built in: inert unless
     # THECA_CRASH_AT names one.

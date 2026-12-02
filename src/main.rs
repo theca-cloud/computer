@@ -137,6 +137,11 @@ enum Command {
         /// counts (usage statistics): not to. `theca statistics on` says yes.
         #[arg(long)]
         no_statistics: bool,
+        /// Don't ask whether to send error reports (what failed and where in
+        /// Theca's code, with paths, emails, addresses and links removed): not to.
+        /// `theca error-reports on` says yes.
+        #[arg(long)]
+        no_error_reports: bool,
     },
     /// The accounts on this device.
     Accounts,
@@ -283,6 +288,14 @@ enum Command {
         #[arg(value_parser = theca::stats::Choice::parse)]
         choice: Option<theca::stats::Choice>,
     },
+    /// Whether this computer sends the project its panics and errors (what
+    /// failed and where in Theca's code, under a random id, with paths,
+    /// emails, addresses and links removed): on or off; shown, or set. Off
+    /// erases the id.
+    ErrorReports {
+        #[arg(value_enum)]
+        action: Option<ErrorReportsAction>,
+    },
     /// How this computer updates: auto (installs and restarts), ask (says
     /// so), off (never checks by itself); shown, or set.
     Updates {
@@ -300,6 +313,16 @@ enum Command {
     },
 }
 
+/// What `theca error-reports` is given.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ErrorReportsAction {
+    On,
+    Off,
+    /// Sends one report, to check the way to the project works.
+    #[value(hide = true)]
+    Test,
+}
+
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
@@ -315,6 +338,11 @@ fn main() -> ExitCode {
         .ok()
         .map(|path| theca::logs::settings_at(&path));
     let _logging = theca::logs::init(settings.as_ref());
+    // The error reports, if this computer said yes: until the process ends (what a panic
+    // queued is sent then, for two seconds at most).
+    let _reporting = state_path(cli.state.clone())
+        .ok()
+        .map(|path| theca::errors::init(&path, theca::errors::dsn().as_deref()));
     let long_running = matches!(cli.command, None | Some(Command::Run { .. }));
     if long_running && let Some(settings) = &settings {
         theca::logs::keep(settings);
@@ -377,6 +405,7 @@ async fn command(cli: Cli) -> Result<()> {
             no_keyring,
             new_libraries,
             no_statistics,
+            no_error_reports,
         } => {
             let name = name.unwrap_or_else(ops::device_name);
             let account = ops::login(
@@ -412,6 +441,7 @@ async fn command(cli: Cli) -> Result<()> {
                 new_libraries_said(account.new_libraries, account.auto_sync_limit)
             );
             ask_statistics(&state, no_statistics)?;
+            ask_error_reports(&state, no_error_reports)?;
             // Nothing added by the login: each chosen with `theca add` (the
             // login worked even if this list can't be had).
             match ops::libraries(&state, &account).await {
@@ -587,6 +617,29 @@ async fn command(cli: Cli) -> Result<()> {
             print_newer_release(&state, &manifest_url).await;
             status(&state)?;
             println!("{}", statistics_said(&state)?);
+            println!("{}", error_reports_said(&state)?);
+        }
+        Command::ErrorReports { action } => {
+            match action {
+                Some(ErrorReportsAction::On) => {
+                    theca::errors::set(&state, theca::stats::Choice::On)?
+                }
+                Some(ErrorReportsAction::Off) => {
+                    theca::errors::set(&state, theca::stats::Choice::Off)?;
+                }
+                Some(ErrorReportsAction::Test) => {
+                    if theca::errors::choice(&state)? != Some(theca::stats::Choice::On) {
+                        return refused("error reports are off: theca error-reports on");
+                    }
+                    if !theca::errors::can_send() {
+                        return refused("no error tracker to send to (a debug build has none)");
+                    }
+                    theca::errors::send_test();
+                    println!("A test report is on its way.");
+                }
+                None => {}
+            }
+            println!("{}", error_reports_said(&state)?);
         }
         Command::Statistics { choice } => {
             if let Some(choice) = choice
@@ -860,7 +913,8 @@ fn service_body(
     let lock = match theca::lock(&path) {
         Ok(lock) => lock,
         Err(e) => {
-            tracing::error!("the service can't start: {e}");
+            // Another process holds the state: the user's doing, not an error report
+            tracing::warn!("the service can't start: {e}");
             return 1;
         }
     };
@@ -958,6 +1012,38 @@ fn statistics_said(state: &State) -> Result<String> {
             None => "Usage statistics: on".to_owned(),
         },
     })
+}
+
+/// `theca error-reports`'s answer, and `theca status`'s last line.
+fn error_reports_said(state: &State) -> Result<String> {
+    Ok(match theca::errors::choice(state)? {
+        None => "Error reports: not asked yet, so off (theca error-reports on|off)".to_owned(),
+        Some(theca::stats::Choice::Off) => "Error reports: off".to_owned(),
+        Some(theca::stats::Choice::On) => match theca::errors::error_id(state)? {
+            Some(id) => format!("Error reports: on, as {id}"),
+            None => "Error reports: on".to_owned(),
+        },
+    })
+}
+
+/// The question about error reports at the end of `theca login`, once (as the statistics').
+fn ask_error_reports(state: &State, no_error_reports: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    let asked = theca::errors::settle(
+        state,
+        no_error_reports,
+        interactive,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+    )?;
+    if let Some(choice) = asked {
+        println!(
+            "Error reports: {} (theca error-reports on|off changes it).",
+            choice.as_str()
+        );
+    }
+    Ok(())
 }
 
 /// The question at the end of `theca login`, once: asked on a terminal, answered off
