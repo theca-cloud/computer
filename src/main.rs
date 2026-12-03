@@ -1215,7 +1215,19 @@ fn status(state: &State) -> Result<()> {
             if p.mode == state::Mode::Drive {
                 let domain = theca::drive::provider::domain_of(state).unwrap_or_default();
                 match theca_fileprovider::host::enabled(&domain) {
-                    Ok(Some(true)) => println!("    a drive, switched on"),
+                    Ok(Some(true)) => {
+                        // Cut off while Theca isn't running (and served again once it is)
+                        let cut_off =
+                            theca_fileprovider::host::disconnected(&domain) == Ok(Some(true));
+                        println!(
+                            "    a drive, switched on{}",
+                            if cut_off {
+                                ", cut off: Theca isn't running"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                     Ok(Some(false)) => {
                         println!("    a drive waiting to be switched on: {SWITCH_ON}")
                     }

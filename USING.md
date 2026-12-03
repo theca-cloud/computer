@@ -130,7 +130,7 @@ Every drive is a folder of one entry, **Theca**, in the list your file manager k
 
 The entry's top level is Theca's: a drive's folder is never renamed, moved or deleted from the file manager (that refuses), and a file moves from a drive to another only as a copy. On Windows a file made at the top of `theca-drives` stays where it is, belongs to no drive, and is never uploaded. A drive made by an earlier version moves into the entry the first time the new version runs (a notice says so, once); nothing not uploaded is lost, and on Windows the files you kept are kept again once the drive has been listed.
 
-**On a Mac, macOS adds a drive switched off**: switch it on in **System Settings → General → Login Items & Extensions → File Providers → Theca** (the app has a button to that pane; `theca status` says when a drive waits for it).
+**On a Mac, macOS adds a drive switched off**: switch it on in **System Settings → General → Login Items & Extensions → File Providers → Theca** (the app has a button to that pane; `theca status` says when a drive waits for it, and when it is cut off because Theca isn't running).
 
 - **Keep a file or folder on this computer** (downloaded, never freed, what arrives later in a folder kept too): **Keep…** in the app, `theca keep <path>`, Windows' **Always keep on this device**, or Finder's **Always Keep on This Mac**. Kept files don't count in the drive limit.
 - **Free its space now** (it stays listed, downloaded again when opened, no longer kept): **Free** in the app, `theca free <path>`, Windows' **Free up space**, or Finder's **Free Up Space** (on what is kept). A file open in a program is freed once it is closed (on a Mac it is refused while open: free it again); an edit not uploaded yet is never freed.
