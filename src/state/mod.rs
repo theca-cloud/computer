@@ -1549,7 +1549,9 @@ impl State {
         let path_ = path.unwrap_or_default();
         match (again, level) {
             (true, _) => tracing::debug!(account, pair, path = path_, "again: {message}"),
-            (false, "error") => tracing::error!(account, pair, path = path_, "{message}"),
+            // A notice is what the user's files and servers did (a file refused, a disk
+            // full): a warning, never an error report
+            (false, "error") => tracing::warn!(account, pair, path = path_, "{message}"),
             (false, _) => tracing::info!(account, pair, path = path_, "{message}"),
         }
         let inserted = self.db().execute(

@@ -200,6 +200,15 @@ pub fn enabled(id: &str) -> Result<Option<bool>, String> {
         .map(|d| d.enabled))
 }
 
+/// Whether the drive is cut from its extension (`disconnect`, until `reconnect`): none when
+/// macOS doesn't have it.
+pub fn disconnected(id: &str) -> Result<Option<bool>, String> {
+    Ok(domains()?
+        .into_iter()
+        .find(|d| d.id == id)
+        .map(|d| d.disconnected))
+}
+
 /// How long the system gets to answer a disconnect or a reconnect: a quit
 /// doesn't wait for a minute.
 const CONNECTING: Duration = Duration::from_secs(10);
@@ -243,6 +252,29 @@ pub fn reconnect(id: &str) -> Result<(), String> {
     // SAFETY: a valid block.
     wait_within(CONNECTING, |block| unsafe {
         manager.reconnectWithCompletionHandler(block)
+    })
+    .map_err(|(why, _)| why)
+}
+
+/// What failed while the drive was cut off, tried again: an open that failed with
+/// `ServerUnreachable` (the drive disconnected, or opened before the app was back) is
+/// throttled by the system, which then waits for the provider to say the problem is over
+/// (theca/computer#129, found on a runner where retries are off: a file opened in the first
+/// seconds after a start never opened again, and the reader blocked on it for as long as it
+/// waited). Called once the reconnect holds.
+pub fn errors_resolved(id: &str) -> Result<(), String> {
+    let manager = listed_manager(id)?;
+    // SAFETY: an extern static of the framework, a code of its domain, no user info.
+    let error = unsafe {
+        NSError::errorWithDomain_code_userInfo(
+            NSFileProviderErrorDomain,
+            NSFileProviderErrorCode::ServerUnreachable.0,
+            None,
+        )
+    };
+    // SAFETY: a valid error and block.
+    wait_within(CONNECTING, |block| unsafe {
+        manager.signalErrorResolved_completionHandler(&error, block)
     })
     .map_err(|(why, _)| why)
 }

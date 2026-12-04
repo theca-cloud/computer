@@ -133,6 +133,15 @@ enum Command {
         /// Default: silent. Its libraries now are added with `theca add`.
         #[arg(long, value_parser = cli_new_libraries)]
         new_libraries: Option<state::NewLibraries>,
+        /// Don't ask whether to send the project a daily summary of rounded
+        /// counts (usage statistics): not to. `theca statistics on` says yes.
+        #[arg(long)]
+        no_statistics: bool,
+        /// Don't ask whether to send error reports (what failed and where in
+        /// Theca's code, with paths, emails, addresses and links removed): not to.
+        /// `theca error-reports on` says yes.
+        #[arg(long)]
+        no_error_reports: bool,
     },
     /// The accounts on this device.
     Accounts,
@@ -272,6 +281,21 @@ enum Command {
     /// Check for a newer release, and install it (in the packages that
     /// update themselves; the others are updated by their package manager).
     Update,
+    /// Whether this computer sends the project a daily summary of rounded
+    /// counts (usage statistics, under a random id): on or off; shown, or
+    /// set. Off erases the id, and the project is asked once to forget it.
+    Statistics {
+        #[arg(value_parser = theca::stats::Choice::parse)]
+        choice: Option<theca::stats::Choice>,
+    },
+    /// Whether this computer sends the project its panics and errors (what
+    /// failed and where in Theca's code, under a random id, with paths,
+    /// emails, addresses and links removed): on or off; shown, or set. Off
+    /// erases the id.
+    ErrorReports {
+        #[arg(value_enum)]
+        action: Option<ErrorReportsAction>,
+    },
     /// How this computer updates: auto (installs and restarts), ask (says
     /// so), off (never checks by itself); shown, or set.
     Updates {
@@ -289,6 +313,16 @@ enum Command {
     },
 }
 
+/// What `theca error-reports` is given.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ErrorReportsAction {
+    On,
+    Off,
+    /// Sends one report, to check the way to the project works.
+    #[value(hide = true)]
+    Test,
+}
+
 fn main() -> ExitCode {
     let matches = Cli::command().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
@@ -304,6 +338,11 @@ fn main() -> ExitCode {
         .ok()
         .map(|path| theca::logs::settings_at(&path));
     let _logging = theca::logs::init(settings.as_ref());
+    // The error reports, if this computer said yes: until the process ends (what a panic
+    // queued is sent then, for two seconds at most).
+    let _reporting = state_path(cli.state.clone())
+        .ok()
+        .map(|path| theca::errors::init(&path, theca::errors::dsn().as_deref()));
     let long_running = matches!(cli.command, None | Some(Command::Run { .. }));
     if long_running && let Some(settings) = &settings {
         theca::logs::keep(settings);
@@ -365,6 +404,8 @@ async fn command(cli: Cli) -> Result<()> {
             token,
             no_keyring,
             new_libraries,
+            no_statistics,
+            no_error_reports,
         } => {
             let name = name.unwrap_or_else(ops::device_name);
             let account = ops::login(
@@ -399,6 +440,8 @@ async fn command(cli: Cli) -> Result<()> {
                 "Libraries new to it later: {}.",
                 new_libraries_said(account.new_libraries, account.auto_sync_limit)
             );
+            ask_statistics(&state, no_statistics)?;
+            ask_error_reports(&state, no_error_reports)?;
             // Nothing added by the login: each chosen with `theca add` (the
             // login worked even if this list can't be had).
             match ops::libraries(&state, &account).await {
@@ -572,7 +615,40 @@ async fn command(cli: Cli) -> Result<()> {
         Command::Status => {
             #[cfg(feature = "self-update")]
             print_newer_release(&state, &manifest_url).await;
-            status(&state)?
+            status(&state)?;
+            println!("{}", statistics_said(&state)?);
+            println!("{}", error_reports_said(&state)?);
+        }
+        Command::ErrorReports { action } => {
+            match action {
+                Some(ErrorReportsAction::On) => {
+                    theca::errors::set(&state, theca::stats::Choice::On)?
+                }
+                Some(ErrorReportsAction::Off) => {
+                    theca::errors::set(&state, theca::stats::Choice::Off)?;
+                }
+                Some(ErrorReportsAction::Test) => {
+                    if theca::errors::choice(&state)? != Some(theca::stats::Choice::On) {
+                        return refused("error reports are off: theca error-reports on");
+                    }
+                    if !theca::errors::can_send() {
+                        return refused("no error tracker to send to (a debug build has none)");
+                    }
+                    theca::errors::send_test();
+                    println!("A test report is on its way.");
+                }
+                None => {}
+            }
+            println!("{}", error_reports_said(&state)?);
+        }
+        Command::Statistics { choice } => {
+            if let Some(choice) = choice
+                && let Some(id) = theca::stats::set(&state, choice)?
+            {
+                // Once, here, before the command ends: 10 seconds at most.
+                theca::stats::erase_here(id).await;
+            }
+            println!("{}", statistics_said(&state)?);
         }
         #[cfg(feature = "self-update")]
         Command::Update => update_now(&path, &state, &manifest_url).await?,
@@ -761,6 +837,9 @@ async fn command(cli: Cli) -> Result<()> {
             let (stop, stopped) = tokio::sync::watch::channel(false);
             #[cfg(feature = "self-update")]
             let restart = keep_updated(&path, &manifest_url, stop.clone(), stopped.clone());
+            // The usage report: not gated by self-update, and sent only from a process that
+            // runs an engine, as this does.
+            tokio::spawn(theca::stats::keep_reporting(path.clone(), stopped.clone()));
             tokio::spawn(async move {
                 stop_signal().await;
                 let _ = stop.send(true);
@@ -834,7 +913,8 @@ fn service_body(
     let lock = match theca::lock(&path) {
         Ok(lock) => lock,
         Err(e) => {
-            tracing::error!("the service can't start: {e}");
+            // Another process holds the state: the user's doing, not an error report
+            tracing::warn!("the service can't start: {e}");
             return 1;
         }
     };
@@ -849,6 +929,9 @@ fn service_body(
     let restart = keep_updated(&path, manifest_url, stopper, stopped.clone());
     #[cfg(not(feature = "self-update"))]
     let _ = (manifest_url, stopper);
+    // The usage report (it says it is run by a service).
+    theca::stats::set_service();
+    runtime.spawn(theca::stats::keep_reporting(path.clone(), stopped.clone()));
     let ran = runtime.block_on(engine::run(path, Handle::default(), stopped));
     drop(lock);
     if let Err(e) = ran {
@@ -871,7 +954,7 @@ fn service_body(
 #[cfg(feature = "self-update")]
 async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let Some(release) = update::check(manifest_url).await? else {
+    let Some(release) = update::check(state, manifest_url).await? else {
         println!("Theca {current} is the latest.");
         return Ok(());
     };
@@ -919,6 +1002,71 @@ async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -
     Ok(())
 }
 
+/// `theca statistics`'s answer, and `theca status`'s last line.
+fn statistics_said(state: &State) -> Result<String> {
+    Ok(match theca::stats::choice(state)? {
+        None => "Usage statistics: not asked yet, so off (theca statistics on|off)".to_owned(),
+        Some(theca::stats::Choice::Off) => "Usage statistics: off".to_owned(),
+        Some(theca::stats::Choice::On) => match theca::stats::installation_id(state)? {
+            Some(id) => format!("Usage statistics: on, as installation {id}"),
+            None => "Usage statistics: on".to_owned(),
+        },
+    })
+}
+
+/// `theca error-reports`'s answer, and `theca status`'s last line.
+fn error_reports_said(state: &State) -> Result<String> {
+    Ok(match theca::errors::choice(state)? {
+        None => "Error reports: not asked yet, so off (theca error-reports on|off)".to_owned(),
+        Some(theca::stats::Choice::Off) => "Error reports: off".to_owned(),
+        Some(theca::stats::Choice::On) => match theca::errors::error_id(state)? {
+            Some(id) => format!("Error reports: on, as {id}"),
+            None => "Error reports: on".to_owned(),
+        },
+    })
+}
+
+/// The question about error reports at the end of `theca login`, once (as the statistics').
+fn ask_error_reports(state: &State, no_error_reports: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    let asked = theca::errors::settle(
+        state,
+        no_error_reports,
+        interactive,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+    )?;
+    if let Some(choice) = asked {
+        println!(
+            "Error reports: {} (theca error-reports on|off changes it).",
+            choice.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// The question at the end of `theca login`, once: asked on a terminal, answered off
+/// without one and with `--no-statistics` (no answer is no).
+fn ask_statistics(state: &State, no_statistics: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let interactive = std::io::stdin().is_terminal();
+    let asked = theca::stats::settle(
+        state,
+        no_statistics,
+        interactive,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+    )?;
+    if let Some(choice) = asked {
+        println!(
+            "Usage statistics: {} (theca statistics on|off changes it).",
+            choice.as_str()
+        );
+    }
+    Ok(())
+}
+
 /// `theca status`'s first line, a newer release (not stored: asked now,
 /// unless updates are `off`).
 #[cfg(feature = "self-update")]
@@ -927,7 +1075,7 @@ async fn print_newer_release(state: &State, manifest_url: &str) {
         return;
     }
     // A status answers at once: a manifest slow to come is no news.
-    let check = update::check(manifest_url);
+    let check = update::check(state, manifest_url);
     let Ok(checked) = tokio::time::timeout(std::time::Duration::from_secs(3), check).await else {
         return tracing::info!("no update check: the manifest took more than 3 s");
     };
@@ -1067,7 +1215,19 @@ fn status(state: &State) -> Result<()> {
             if p.mode == state::Mode::Drive {
                 let domain = theca::drive::provider::domain_of(state).unwrap_or_default();
                 match theca_fileprovider::host::enabled(&domain) {
-                    Ok(Some(true)) => println!("    a drive, switched on"),
+                    Ok(Some(true)) => {
+                        // Cut off while Theca isn't running (and served again once it is)
+                        let cut_off =
+                            theca_fileprovider::host::disconnected(&domain) == Ok(Some(true));
+                        println!(
+                            "    a drive, switched on{}",
+                            if cut_off {
+                                ", cut off: Theca isn't running"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                     Ok(Some(false)) => {
                         println!("    a drive waiting to be switched on: {SWITCH_ON}")
                     }

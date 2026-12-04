@@ -60,7 +60,20 @@ The app and the CLI update themselves from Theca's releases, except what a packa
 - **In the app**: Settings, Updates: the setting, **Check for updates**, and a new version with its release notes and **Install and restart**. The tray has **Check for updates…**, and says **Update to X.Y.Z** while one waits: click it to install.
 - **CLI**: `theca updates auto`, `ask` or `off` sets it (`theca updates` shows it). `theca update` checks and installs now, whatever the setting: the binary is replaced where it is, by a user who can write it (`sudo theca update` for `/usr/local/bin/theca`); a running `theca run` goes on with the old version until it starts again. In `auto`, `theca run` installs the new version and starts it in its place, when it can write its binary.
 - **`theca update` with the app open** hands over: the app installs and restarts. Without a display (a server over ssh), there is no app to hand over to: it installs itself, and says so.
+- **What a check sends**: it tells `stats.theca.rs` (the project's collector) that a check is made, then reads the latest release's manifest from GitHub (which sees your address, as for any download from it): the collector only counts, and never says where the manifest is. It sends this version, your operating system and architecture, the kind of package (`dmg`, `exe`, `appimage`, `deb`, `rpm`, `cli`) and whether it is your first check of the day, the week and the month: no identifier, nothing about your files, accounts or servers, and the collector stores no address. It is how we know how many people run Theca and on what. It waits at most 5 seconds for the collector, and reads the manifest without it when it doesn't answer. `off` asks neither. `THECA_STATS_URL` points the checks at a collector of your own.
 - **What it leaves**: on Windows, the binary it replaced, set aside as `theca.exe.old` beside it (it may still be running), removed at the next update. `theca status` waits 3 seconds at most to say a new version is out: offline, it says nothing of it.
+
+### Usage statistics
+
+Theca asks once, after your first sign-in (a card in the app; a `[y/N]` at the end of `theca login`, where `--no-statistics` or no terminal says no): **may it send the project a daily summary?** No answer is no, and nothing is sent. When it is yes, once a day, from the app, `theca run` and the service, it sends `stats.theca.rs` this version and your system (its name and version, the kind of package), whether you use the app or the service, and **rounded** counts of your accounts, synced folders and drives (`0`, `1`, `2-10`, `11-100`, `101-1000`, more), under a **random id** made for this: never your files, names, folders, servers or addresses, and the collector stores no address. It is how we see what Theca is used for. The update checks above are a separate matter: they carry no id at all.
+
+Turn it off, or on, in the app (Settings, Usage statistics, with the id shown) or with `theca statistics off` and `theca statistics on` (`theca statistics` and `theca status` show it). Turning it off erases the id here and asks `stats.theca.rs` once to forget it, and doesn't ask again: if that one request doesn't arrive, what the collector kept expires after 13 months. Turned on again, it is a new, unrelated id. `THECA_STATS_URL` points both at a collector of your own.
+
+### Error reports
+
+The same question is asked once more, after the statistics' (a second line on the card; a second `[y/N]` at the end of `theca login`, where `--no-error-reports` or no terminal says no): **may it send the project its panics and errors?** No answer is no, and nothing is sent. When it is yes, a crash or an error of Theca's own code is sent to `errors.theca.rs` with what failed and where in the code (its message, the file names and lines of its stack, the few warnings just before it), this version and your system, under a **random id** made for this (not the statistics' one): with every path, email address, IP address and web address replaced by `[redacted]` before anything leaves, and the computer's name never sent. What a program can't tell from a word stays: the name of a server in an error message, or a file name with no folder (the redaction is Theca's own code, and it is read in `theca-common`). What your files, your disk or your servers do (a file refused, a disk full, a server down) is not an error of ours and is not sent. It is how we find the bugs you didn't report.
+
+Turn it off, or on, in the app (Settings, Error reports) or with `theca error-reports off` and `theca error-reports on` (`theca error-reports` and `theca status` show it). Turning it off erases the id here; turned on again, it is a new, unrelated id. `THECA_ERROR_REPORTS_DSN` points the reports at a tracker of your own.
 
 ### Windows' SmartScreen
 
@@ -117,7 +130,7 @@ Every drive is a folder of one entry, **Theca**, in the list your file manager k
 
 The entry's top level is Theca's: a drive's folder is never renamed, moved or deleted from the file manager (that refuses), and a file moves from a drive to another only as a copy. On Windows a file made at the top of `theca-drives` stays where it is, belongs to no drive, and is never uploaded. A drive made by an earlier version moves into the entry the first time the new version runs (a notice says so, once); nothing not uploaded is lost, and on Windows the files you kept are kept again once the drive has been listed.
 
-**On a Mac, macOS adds a drive switched off**: switch it on in **System Settings → General → Login Items & Extensions → File Providers → Theca** (the app has a button to that pane; `theca status` says when a drive waits for it).
+**On a Mac, macOS adds a drive switched off**: switch it on in **System Settings → General → Login Items & Extensions → File Providers → Theca** (the app has a button to that pane; `theca status` says when a drive waits for it, and when it is cut off because Theca isn't running).
 
 - **Keep a file or folder on this computer** (downloaded, never freed, what arrives later in a folder kept too): **Keep…** in the app, `theca keep <path>`, Windows' **Always keep on this device**, or Finder's **Always Keep on This Mac**. Kept files don't count in the drive limit.
 - **Free its space now** (it stays listed, downloaded again when opened, no longer kept): **Free** in the app, `theca free <path>`, Windows' **Free up space**, or Finder's **Free Up Space** (on what is kept). A file open in a program is freed once it is closed (on a Mac it is refused while open: free it again); an edit not uploaded yet is never freed.
@@ -154,6 +167,7 @@ Wants=network-online.target
 [Service]
 User=%i
 ExecStart=/usr/bin/theca run
+Environment=THECA_SERVICE=1
 Restart=on-failure
 RestartSec=10
 
@@ -186,7 +200,7 @@ theca status                            # what syncs, what it's doing, errors
 
 A login adds no library: it lists them with the `theca add` lines to choose with. What libraries new to the account later do is `--new-libraries`: `silent` by default (listed only, `theca libraries`), `sync` (up to the size limit), or `drive`.
 
-Every command and its options: `theca --help`, `theca <command> --help`. The commands: `login`, `accounts`, `account` (an account's default folder, and what libraries new to it do: `--new-libraries sync|drive|notify|silent`, `--auto-sync-limit 2GB`, 0 for no limit), `remove-account`, `libraries`, `add`, `remove`, `pause`, `resume`, `locate` (a folder moved or on another disk), `status` (its notices come under a heading, each with its number), `dismiss` (a notice by its number, or `--all`: the app's window dismisses them too; an error of the connection to the server goes by itself once it is back), `undo` (restores what the last deletion moved to the trash), `run`, `service` (Windows: `on`, `off`, above), `logs`, `update` and `updates` (above); for drives, `keep`, `free`, `drive-limit`. A script logs in without a browser with an app password made in the web app: `THECA_TOKEN=… theca login <instance>`.
+Every command and its options: `theca --help`, `theca <command> --help`. The commands: `login`, `accounts`, `account` (an account's default folder, and what libraries new to it do: `--new-libraries sync|drive|notify|silent`, `--auto-sync-limit 2GB`, 0 for no limit), `remove-account`, `libraries`, `add`, `remove`, `pause`, `resume`, `locate` (a folder moved or on another disk), `status` (its notices come under a heading, each with its number), `dismiss` (a notice by its number, or `--all`: the app's window dismisses them too; an error of the connection to the server goes by itself once it is back), `undo` (restores what the last deletion moved to the trash), `run`, `service` (Windows: `on`, `off`, above), `logs`, `update` and `updates` (above), `statistics` and `error-reports` (above); for drives, `keep`, `free`, `drive-limit`. A script logs in without a browser with an app password made in the web app: `THECA_TOKEN=… theca login <instance>`.
 
 One `theca run`, or the app, syncs a state file at a time: a second one refuses to start. `run` stops within a few seconds on Ctrl-C or `SIGTERM`.
 
@@ -209,6 +223,8 @@ A command exits with 0 on success, and anything else on an error. The codes belo
 | `THECA_STATE` | The state file, instead of the default below (`--state`) |
 | `THECA_TOKEN` | `login`: an app password made in the web app, instead of the browser (`--token`) |
 | `THECA_NO_KEYRING` | `login`: set (to anything but `0`, `false`, `no` or `off`), keeps the app password in the state file (`--no-keyring`) |
+| `THECA_STATS_URL` | Where the update checks and the usage report go, instead of `https://stats.theca.rs` (a collector of your own: the `thecacloud/stats` image). A debug build, which no package is, has none by default |
+| `THECA_SERVICE` | Set to `1` by the service's unit (`theca@.service`): the usage report says it is made by a service. Nothing else reads it |
 | `RUST_LOG` | What the log shows, on the error output and in the log files, over `theca logs --level`: `theca=debug` for more |
 
 ### Logs

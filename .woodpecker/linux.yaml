@@ -36,6 +36,35 @@ services:
       # The server refuses other collations.
       POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8
 
+  # The error tracker the error reports are tried against: a real GlitchTip, with a Postgres of
+  # its own. Services start together and can't wait for each other: GlitchTip waits for its
+  # database in its own command, and scripts/ci.sh test, through scripts/glitchtip.sh, waits for
+  # it to answer (core's CI does the same).
+  - name: glitchtip-postgres
+    image: postgres:18
+    environment:
+      POSTGRES_USER: glitchtip
+      POSTGRES_PASSWORD: glitchtip
+      POSTGRES_DB: glitchtip
+
+  - name: glitchtip
+    image: glitchtip/glitchtip:7.0.0
+    environment:
+      DATABASE_URL: postgres://glitchtip:glitchtip@glitchtip-postgres:5432/glitchtip
+      SECRET_KEY: ci-only-a-key-that-protects-nothing
+      # What it writes into a project's DSN: the address the tests reach it at
+      GLITCHTIP_DOMAIN: http://glitchtip:8000
+      DEFAULT_FROM_EMAIL: glitchtip@localhost
+      EMAIL_URL: consolemail://
+      # Empty, not unset: without a Valkey it would look for a host `valkey` and never answer
+      VALKEY_URL: ""
+      ENABLE_USER_REGISTRATION: "true"
+      ENABLE_ORGANIZATION_CREATION: "true"
+    commands:
+      - cd /code
+      - until python -c "import socket; socket.create_connection(('glitchtip-postgres', 5432), 2)" 2>/dev/null; do sleep 1; done
+      - exec ./bin/start.sh
+
 # Built and pushed by scripts/ci-image.sh; tag = the Rust version in
 # rust-toolchain.toml. Rust, Node, WebKitGTK and the app's test tools.
 variables:
@@ -44,6 +73,9 @@ variables:
     pull: true
     environment:
       DATABASE_URL: postgres://theca:theca@postgres:5432/theca
+      GLITCHTIP_URL: http://glitchtip:8000
+      # The error reports' tests fail, not skip, without it
+      THECA_TEST_GLITCHTIP: "1"
 
 steps:
   # Licenses and advisories: no build, so it runs alongside the others.

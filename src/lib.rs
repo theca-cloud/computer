@@ -5,6 +5,7 @@
 pub mod autostart;
 pub mod drive;
 pub mod engine;
+pub mod errors;
 pub mod exec;
 #[cfg(feature = "gui")]
 pub mod gui;
@@ -16,6 +17,7 @@ pub mod plan;
 #[cfg(windows)]
 pub mod service;
 pub mod state;
+pub mod stats;
 pub mod update;
 
 /// The CLI's exit codes besides 0, success. Indications only: what 1.x

@@ -384,22 +384,141 @@ impl Installed {
 
 /// The release at `url` (`MANIFEST`, or `theca update --manifest`'s), if
 /// it's newer than this client; one that doesn't parse is none.
-pub async fn check(url: &str) -> Result<Option<Manifest>, UpdateError> {
+///
+/// At `MANIFEST` the collector is told of the check first (`counted`), unless updates are
+/// `off`; the manifest is then always read from `url`, never from where the collector
+/// points: it only counts. An explicit manifest is read as it is: the collector is never
+/// asked.
+pub async fn check(state: &State, url: &str) -> Result<Option<Manifest>, UpdateError> {
+    let collector = (url == MANIFEST).then(collector);
+    check_with(state, url, collector.as_deref()).await
+}
+
+/// `check`, with the collector to tell given (none: the manifest at `url` is read as it
+/// is).
+pub async fn check_with(
+    state: &State,
+    url: &str,
+    collector: Option<&str>,
+) -> Result<Option<Manifest>, UpdateError> {
+    // `off` asks nobody but the manifest's own address (an update asked for by hand).
+    if let Some(base) = collector.filter(|_| mode(state).is_ok_and(|mode| mode != Mode::Off)) {
+        match tokio::time::timeout(STATS_TIMEOUT, counted(state, base)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("the collector didn't count the check: {e}"),
+            Err(_) => tracing::debug!("the collector took more than {STATS_TIMEOUT:?}"),
+        }
+    }
     let json = fetch(url).await?;
     Ok(Manifest::parse(&String::from_utf8_lossy(&json))
         .filter(|m| m.is_newer_than(env!("CARGO_PKG_VERSION"))))
 }
 
-async fn fetch(url: &str) -> Result<Vec<u8>, UpdateError> {
+/// The collector the checks and the reports go to: the project's (it counts them, a check
+/// without any id), or the operator's `THECA_STATS_URL`.
+pub fn collector() -> String {
+    std::env::var("THECA_STATS_URL")
+        .ok()
+        .filter(|base| !base.is_empty())
+        .unwrap_or_else(|| STATS.to_owned())
+}
+
+/// The project's collector. A debug build (every test, `cargo run`) has a dead local address
+/// instead: nothing but a release can reach `stats.theca.rs` unless `THECA_STATS_URL` says so,
+/// so a test or a developer's run never counts as a user. (Port 9 is the discard port:
+/// refused at once.)
+pub const STATS: &str = if cfg!(debug_assertions) {
+    "http://127.0.0.1:9"
+} else {
+    "https://stats.theca.rs"
+};
+
+/// The package this build is (`ci/package.sh` and `ci/cli-package.sh` set
+/// `THECA_PACKAGE`: `dmg`, `exe`, `appimage`, `deb`, `rpm`, `cli`); `dev` otherwise.
+pub(crate) const PACKAGE: &str = match option_env!("THECA_PACKAGE") {
+    Some(package) => package,
+    None => "dev",
+};
+
+/// The state's setting holding the UTC date of the last check the collector answered.
+const LAST_CHECK: &str = "last_check";
+
+/// How long the collector has to answer before the manifest is read without it.
+const STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Tells the collector at `base` of this check: this version, system and package and the
+/// first of the day, week and month it is (from `last_check`, written once the collector
+/// has answered at all). Whatever it answers, redirect or body, is not read: the manifest
+/// comes from its own known address.
+async fn counted(state: &State, base: &str) -> Result<(), UpdateError> {
     let error = |e: reqwest::Error| UpdateError::Download(e.to_string());
-    // theca-client's TLS provider, installed as it does.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .read_timeout(std::time::Duration::from_secs(60))
+    let today = chrono::Utc::now().date_naive();
+    let last = state
+        .setting(LAST_CHECK)
+        .ok()
+        .flatten()
+        .and_then(|date| date.parse().ok());
+    let mut url = reqwest::Url::parse(&format!("{}/v1/check/computer", base.trim_end_matches('/')))
+        .map_err(|e| UpdateError::Download(e.to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("version", env!("CARGO_PKG_VERSION"))
+        .append_pair("os", std::env::consts::OS)
+        .append_pair("arch", std::env::consts::ARCH)
+        .append_pair("package", PACKAGE)
+        .append_pair("new", &firsts(last, today));
+    let client = builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(error)?;
-    let response = client
+    let answer = client.get(url).send().await.map_err(error)?;
+    let _ = state.set_setting(LAST_CHECK, &today.to_string());
+    if answer.status().is_server_error() {
+        return Err(UpdateError::Download(format!("status {}", answer.status())));
+    }
+    Ok(())
+}
+
+/// Which "first check" a check is: `d` when the last one wasn't today (UTC), `w` when it
+/// wasn't this ISO week, `m` when it wasn't this month; all three without a last one.
+pub fn firsts(last: Option<chrono::NaiveDate>, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let Some(last) = last else {
+        return "dwm".to_owned();
+    };
+    let mut firsts = String::new();
+    if last != today {
+        firsts.push('d');
+    }
+    if last.iso_week() != today.iso_week() {
+        firsts.push('w');
+    }
+    if (last.year(), last.month()) != (today.year(), today.month()) {
+        firsts.push('m');
+    }
+    firsts
+}
+
+/// The HTTP client of the manifest, the collector and the packages: theca-client's TLS
+/// provider, and the User-Agent the engine sends too.
+pub(crate) fn builder() -> reqwest::ClientBuilder {
+    // theca-client's TLS provider, installed as it does.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent(format!(
+            "theca-computer/{} ({}; {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(60))
+}
+
+async fn fetch(url: &str) -> Result<Vec<u8>, UpdateError> {
+    let error = |e: reqwest::Error| UpdateError::Download(e.to_string());
+    let response = builder()
+        .build()
+        .map_err(error)?
         .get(url)
         .send()
         .await
@@ -484,7 +603,7 @@ where
     if mode == Mode::Off {
         return Checked::Off;
     }
-    let manifest = match check(url).await {
+    let manifest = match check(state, url).await {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return Checked::Latest,
         Err(e) => {
@@ -642,6 +761,14 @@ fn replace(exe: &std::path::Path, binary: &[u8]) -> Result<(), UpdateError> {
 
 #[cfg(test)]
 mod tests {
+    /// A test or a developer's build must never be able to count as a user: its default
+    /// collector isn't the project's, which only a release build has.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_debug_build_never_reaches_the_projects_collector_by_default() {
+        assert_eq!(super::STATS, "http://127.0.0.1:9");
+    }
+
     use super::*;
 
     /// Missing, unknown, invalid: the default; each mode read back as stored.

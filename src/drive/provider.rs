@@ -1210,6 +1210,12 @@ pub fn set_connected(state: &State, connected: bool) -> bool {
     match done {
         Ok(()) => {
             tracing::debug!("the drives {what}");
+            // What was opened while the drive was cut off, or before it was back, failed
+            // as unreachable and is throttled: the system tries it again once told the
+            // problem is over (theca/computer#129). The reconnect holds either way.
+            if connected && let Err(e) = host::errors_resolved(&domain) {
+                tracing::warn!("what failed while the drives were cut off isn't tried again: {e}");
+            }
             true
         }
         Err(e) => {

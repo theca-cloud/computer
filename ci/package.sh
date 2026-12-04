@@ -308,11 +308,13 @@ fi
 sign() {
     ui/node_modules/.bin/tauri signer sign "$1" >/dev/null
 }
+# `package` is what the build tells the collector it is (THECA_PACKAGE, read by
+# src/update.rs at build time: the update check and the usage report count by it).
 case $os in
 # The .app too: the updater's .app.tar.gz is made from it.
-macos) bundles=app,dmg ;;
-windows) bundles=nsis ;;
-linux) bundles=appimage ;;
+macos) bundles=app,dmg package=dmg ;;
+windows) bundles=nsis package=exe ;;
+linux) bundles=appimage package=appimage ;;
 esac
 # macOS's drive: its extension built and signed first, for Tauri to copy
 # into the app (tauri.conf.json, bundle.macOS.files) without signing it with
@@ -345,15 +347,18 @@ fi
 if [ "$os" = macos ]; then
     bundle_config="$bundle_config,\"macOS\":{\"entitlements\":\"target/app.entitlements\"}"
 fi
-tauri_build "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{$bundle_config},\"plugins\":{\"updater\":{\"pubkey\":\"$signing_pub\"}}}" \
+THECA_PACKAGE=$package tauri_build "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{$bundle_config},\"plugins\":{\"updater\":{\"pubkey\":\"$signing_pub\"}}}" \
     --bundles "$bundles" --features self-update
 # Linux's app a second time, without self-update: the .deb and the .rpm, which
 # add our repository (ci/packages/) to what apt and dnf read.
 if [ "$os" = linux ]; then
     deb_files="\"/etc/apt/sources.list.d/theca.sources\":\"ci/packages/theca.sources\",\"/usr/share/keyrings/theca.gpg\":\"$tmp/theca.gpg\""
     rpm_files="\"/etc/yum.repos.d/theca.repo\":\"ci/packages/theca.repo\",\"/etc/pki/rpm-gpg/RPM-GPG-KEY-theca\":\"ci/packages.asc\""
-    tauri_build "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"linux\":{\"deb\":{\"files\":{$deb_files}},\"rpm\":{\"files\":{$rpm_files}}}}}" \
-        --bundles deb,rpm
+    # Each its own build: the app tells the collector which package it came in.
+    THECA_PACKAGE=deb tauri_build "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"linux\":{\"deb\":{\"files\":{$deb_files}}}}}" \
+        --bundles deb
+    THECA_PACKAGE=rpm tauri_build "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"linux\":{\"rpm\":{\"files\":{$rpm_files}}}}}" \
+        --bundles rpm
 fi
 # theca-cli, the command line for apt and dnf: the CLI a third time, without
 # self-update (ci/cli-package.sh).
@@ -364,7 +369,7 @@ fi
 # The CLI: no GUI library linked (ADR 0004). Not on macOS since 1.2.0: a
 # Mac's CLI is the app's own `theca` (its drive needs the app's extension).
 if [ "$os" != macos ]; then
-    cargo build --release --features self-update --target-dir target/cli
+    THECA_PACKAGE=cli cargo build --release --features self-update --target-dir target/cli
     mkdir "$tmp/$cli"
     cp LICENSE README.md USING.md "$tmp/$cli/"
 fi

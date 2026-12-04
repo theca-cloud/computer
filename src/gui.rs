@@ -141,6 +141,8 @@ pub fn run(
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            set_statistics,
+            set_error_reports,
             libraries,
             first_step,
             proposed_folder,
@@ -192,6 +194,11 @@ pub fn run(
             let handle = app.handle().clone();
             #[cfg(feature = "self-update")]
             keep_updated(&handle, stopped.clone());
+            // The usage report: not gated by self-update, from the process that runs the engine.
+            tauri::async_runtime::spawn(crate::stats::keep_reporting(
+                state_path.clone(),
+                stopped.clone(),
+            ));
             let running = tauri::async_runtime::spawn(async move {
                 if let Err(e) = engine::run(state_path, engine, stopped).await {
                     tracing::error!("the engine stopped: {e}");
@@ -245,7 +252,8 @@ pub fn run(
             #[cfg(feature = "self-update")]
             match app.state::<App>().restart.lock().expect("restart").take() {
                 Some(Restart::Exec(installed)) => {
-                    tracing::error!("the update didn't start: {}", installed.restart());
+                    // The system's refusal: a warning, not an error report
+                    tracing::warn!("the update didn't start: {}", installed.restart());
                 }
                 Some(Restart::Tauri) => tauri::process::restart(&app.env()),
                 None => {}
@@ -414,7 +422,7 @@ fn update_now(app: &AppHandle, manifest_url: Option<String>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let url = manifest_url.unwrap_or_else(|| app.state::<App>().manifest_url.clone());
-        let release = match update::check(&url).await {
+        let release = match update::check(&state(&app), &url).await {
             Ok(Some(release)) => release,
             Ok(None) => return,
             Err(e) => return tracing::warn!("theca update: {e}"),
@@ -568,7 +576,10 @@ async fn check_updates(app: AppHandle) -> Answer<Updates> {
     #[cfg(feature = "self-update")]
     {
         let url = app.state::<App>().manifest_url.clone();
-        match crate::update::check(&url).await.map_err(err)? {
+        match crate::update::check(&state(&app), &url)
+            .await
+            .map_err(err)?
+        {
             Some(manifest) => offer(&app, &manifest, None),
             None => {
                 app.state::<App>().offered.lock().expect("offered").take();
@@ -678,7 +689,8 @@ fn open_window(app: &AppHandle) {
     let window = match window {
         Ok(window) => window,
         Err(e) => {
-            tracing::error!("the window: {e}");
+            // No display or no web view: the computer's, not a bug of ours
+            tracing::warn!("the window: {e}");
             return;
         }
     };
@@ -1176,6 +1188,14 @@ struct Status {
     notices: Vec<NoticeView>,
     /// Per account (its ID, a string as a JSON key), the libraries offered.
     offered: std::collections::HashMap<i64, Vec<crate::state::Offer>>,
+    /// The usage statistics: `on`, `off`, or none (the question isn't answered yet).
+    statistics: Option<&'static str>,
+    /// This installation's id at the collector, while they are on.
+    installation_id: Option<String>,
+    /// The error reports: `on`, `off`, or none (the question isn't answered yet).
+    error_reports: Option<&'static str>,
+    /// The id the error reports carry, while they are on.
+    error_id: Option<String>,
 }
 
 #[tauri::command]
@@ -1230,7 +1250,35 @@ fn status(app: AppHandle) -> Answer<Status> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        statistics: crate::stats::choice(&state)
+            .map_err(err)?
+            .map(crate::stats::Choice::as_str),
+        installation_id: crate::stats::installation_id(&state)
+            .map_err(err)?
+            .map(|id| id.to_string()),
+        error_reports: crate::errors::choice(&state)
+            .map_err(err)?
+            .map(crate::errors::Choice::as_str),
+        error_id: crate::errors::error_id(&state)
+            .map_err(err)?
+            .map(|id| id.to_string()),
     })
+}
+
+/// The error reports, on or off: off erases the id, and nothing leaves from then on.
+#[tauri::command]
+fn set_error_reports(app: AppHandle, on: bool) -> Answer<()> {
+    crate::errors::set(&state(&app), on.into()).map_err(err)
+}
+
+/// The usage statistics, on or off: off erases the id here, and the collector is asked once
+/// to forget it (in the background: the window doesn't wait for it).
+#[tauri::command]
+fn set_statistics(app: AppHandle, on: bool) -> Answer<()> {
+    if let Some(id) = crate::stats::set(&state(&app), on.into()).map_err(err)? {
+        tauri::async_runtime::spawn(crate::stats::erase_here(id));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

@@ -167,6 +167,9 @@ pub fn init(settings: Option<&Settings>) -> Logging {
     let _ = tracing_subscriber::registry()
         .with(file)
         .with(stderr)
+        // The error reports (they do nothing until `errors::init` starts the SDK)
+        .with(crate::errors::error_layer())
+        .with(crate::errors::breadcrumb_layer())
         .try_init();
     if let Some(problem) = problem {
         tracing::warn!("{problem}");

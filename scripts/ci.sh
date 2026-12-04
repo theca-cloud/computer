@@ -20,6 +20,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# theca-stats (the collector the update tests run, a dev-dependency) checks its queries
+# when it compiles: against its own committed data, never against a database (ours has
+# none of its tables).
+export SQLX_OFFLINE=true
+
 step=${1:-all}
 filter=${2:-}
 case "$step" in
@@ -144,6 +149,13 @@ if [ "$step" = all ] || [ "$step" = test ]; then
     # The engines' debug lines, each device's named: printed for a failed test
     # only (captured), so a failure seen once on CI says what happened.
     export RUST_LOG="${RUST_LOG:-theca=debug}"
+    # The error reports' tests run against a real GlitchTip: in CI its URL is in the
+    # environment and its test account and token are made here, once it answers; locally
+    # .env has both (scripts/dev.sh). Without either, those tests skip (tests/errors.rs).
+    if [ -n "${GLITCHTIP_URL:-}" ]; then
+        GLITCHTIP_TOKEN=$(scripts/glitchtip.sh) || exit 1
+        export GLITCHTIP_TOKEN
+    fi
     server
     # The crash tests' named points (tests/crash.rs) built in: inert unless
     # THECA_CRASH_AT names one.

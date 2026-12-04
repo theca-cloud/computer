@@ -750,15 +750,53 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
 
     // Started again: served, and the same folder. A file not opened while
     // Theca was stopped opens; the one that failed then is told apart from it
-    // (the system may hold off on an item whose open failed: #129).
+    // (the system holds off on an item whose open failed, and is told it may try again
+    // once the app is back: #129).
     let _run = start();
+    // Not opened before macOS says the drive is served again (as the app, with its extension,
+    // sees it: only it can ask): an open in the first milliseconds, before the app has
+    // reconnected it, fails as the cut-off ones do, and its reader waits on the system for
+    // as long as the test does (found on a runner by streaming the system's log: the test
+    // opened `c.txt` 20 ms after spawning the app).
+    eventually("the drive served again", || async {
+        let status = Command::new(&theca)
+            .arg("--state")
+            .arg(&state_path)
+            .arg("status")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&status.stdout);
+        said.contains("a drive, switched on") && !said.contains("cut off")
+    })
+    .await;
     let c = folder.join("c.txt");
+    // What a failed open said, once for each different answer: a run that fails here tells
+    // why in its output (the system's log says nothing when the open never reaches it).
+    let said = std::cell::RefCell::new(String::new());
+    let opens = |file: &Path, expected: &str| {
+        let out = materializing(&["cat", &file.to_string_lossy()]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if stdout == expected {
+            return true;
+        }
+        let answer = format!(
+            "opening {}: {:?}, stdout {stdout:?}, stderr {:?}",
+            file.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if *said.borrow() != answer {
+            println!("{answer}");
+            *said.borrow_mut() = answer;
+        }
+        false
+    };
     eventually("a file not downloaded opens again", || async {
-        read(&c) == "untouched"
+        opens(&c, "untouched")
     })
     .await;
     eventually("the file that failed opens again", || async {
-        read(&b) == "below"
+        opens(&b, "below")
     })
     .await;
     assert!(

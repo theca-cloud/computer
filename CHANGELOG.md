@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.0] - 2026-12-04
+
+### Features
+
+- **statistics**: The app counts its update checks and asks once before sending a daily summary
+- **errors**: The computer asks, then sends its panics and errors as redacted error reports (theca/computer#142, #143, #144)
+
+### Fixes
+
+- **deps**: Cross-spawn 7.1.2 for GHSA-ghv9-86vm-4v8m
+- **deps**: Minimatch past GHSA-hqmv-qgp3-jx75 in the app's page, which failed the dependency audit (theca/computer#147)
+- **errors**: The crash test measures what the guard adds after the SDK's hook, not the whole crash (theca/computer#143)
+- **drive**: On a Mac, a file opened while Theca was stopped opens again once Theca is back (theca/computer#129)
+- **deps**: Pin-project-lite 0.2.19, 0.2.17 was yanked and failed cargo deny (theca/computer#148)
+
 ## [1.5.0] - 2026-11-27
 
 ### Features

@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::serve;
+use common::{answering, nothing_listens, serve};
 
 use theca::state::State;
 use theca::update::{self, Checked, Installed, Mode, UpdateError};
@@ -206,7 +206,11 @@ fn server(version: &str) -> Vec<(String, Option<String>)> {
 async fn cli_updates_itself() {
     let key = Key::new();
     let release = Release::new(|a| key.sign(a));
-    let manifest = update::check(&release.manifest).await.unwrap().unwrap();
+    let (_state_dir, state) = state_in(Mode::Ask);
+    let manifest = update::check(&state, &release.manifest)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(manifest.version, "9.0.0");
     update::install(
         &manifest,
@@ -238,7 +242,11 @@ async fn refused(
     key: &Key,
     servers: &[(String, Option<String>)],
 ) -> UpdateError {
-    let manifest = update::check(&release.manifest).await.unwrap().unwrap();
+    let (_state_dir, state) = state_in(Mode::Ask);
+    let manifest = update::check(&state, &release.manifest)
+        .await
+        .unwrap()
+        .unwrap();
     let error = update::install(&manifest, &key.public(), servers, &release.installed)
         .await
         .unwrap_err();
@@ -314,7 +322,11 @@ async fn a_link_to_the_binary_stays_a_link() {
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("theca");
     std::os::unix::fs::symlink(&release.exe, &link).unwrap();
-    let manifest = update::check(&release.manifest).await.unwrap().unwrap();
+    let (_state_dir, state) = state_in(Mode::Ask);
+    let manifest = update::check(&state, &release.manifest)
+        .await
+        .unwrap()
+        .unwrap();
     update::install(
         &manifest,
         &key.public(),
@@ -343,7 +355,11 @@ async fn an_appimage_updates_itself_without_a_display() {
         release.installed.target(),
         format!("linux-{}", std::env::consts::ARCH)
     );
-    let manifest = update::check(&release.manifest).await.unwrap().unwrap();
+    let (_state_dir, state) = state_in(Mode::Ask);
+    let manifest = update::check(&state, &release.manifest)
+        .await
+        .unwrap()
+        .unwrap();
     update::install(
         &manifest,
         &key.public(),
@@ -452,10 +468,16 @@ async fn auto_offers_what_it_cant_install() {
 
 /// `theca` on `state`, its exit code and what it printed.
 fn theca(state: &Path, args: &[&str]) -> (i32, String, String) {
+    theca_with(state, args, &[])
+}
+
+/// `theca`, with `env` set.
+fn theca_with(state: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_theca"))
         .arg("--state")
         .arg(state)
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     (
@@ -676,4 +698,363 @@ async fn an_older_release_announced_as_newer_is_refused() {
             signed: "theca-cli-1.2.0-linux-x86_64.tar.gz".into(),
         }
     );
+}
+
+// The update check through the collector (sprint Usage statistics): a check is counted
+// there without any id; the manifest is always read at its own address, whatever the
+// collector answers or points to; an explicit manifest and `off` tell the collector nothing.
+
+/// Which first checks a check is, from the date of the last one (a Friday: 2026-11-27).
+#[test]
+fn firsts_are_read_from_the_date_of_the_last_check() {
+    let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let today = date(2026, 11, 27);
+    assert_eq!(update::firsts(None, today), "dwm");
+    assert_eq!(update::firsts(Some(today), today), "");
+    assert_eq!(update::firsts(Some(date(2026, 11, 26)), today), "d");
+    // The Sunday before: the previous ISO week, the same month.
+    assert_eq!(update::firsts(Some(date(2026, 11, 22)), today), "dw");
+    assert_eq!(update::firsts(Some(date(2026, 10, 30)), today), "dwm");
+    assert_eq!(update::firsts(Some(date(2025, 11, 27)), today), "dwm");
+    // 2025-12-31 and 2026-01-01 are in the same ISO week (2026-W01).
+    assert_eq!(
+        update::firsts(Some(date(2025, 12, 31)), date(2026, 1, 1)),
+        "dm"
+    );
+}
+
+/// A collector that isn't there: the manifest is read at its own address, within
+/// the 5 seconds the collector had.
+#[tokio::test]
+async fn without_the_collector_the_manifest_is_read_at_its_own_address() {
+    let release = Release::small(|a| Key::new().sign(a));
+    let (_dir, state) = state_in(Mode::Ask);
+    let started = std::time::Instant::now();
+    let found = update::check_with(&state, &release.manifest, Some(&nothing_listens()))
+        .await
+        .unwrap()
+        .expect("a release");
+    assert_eq!(found.version, "9.0.0");
+    assert!(release.requests.load(Ordering::SeqCst) > 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// A collector that answers an error, or something that isn't a manifest: the same.
+#[tokio::test]
+async fn a_collector_answering_wrongly_leaves_the_manifest_to_its_own_address() {
+    for response in [
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ] {
+        let release = Release::small(|a| Key::new().sign(a));
+        let (collector, asked) = answering(response);
+        let (_dir, state) = state_in(Mode::Ask);
+        let found = update::check_with(&state, &release.manifest, Some(&collector))
+            .await
+            .unwrap()
+            .expect("a release");
+        assert_eq!(found.version, "9.0.0", "{response}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "{response}");
+        assert!(release.requests.load(Ordering::SeqCst) > 0, "{response}");
+    }
+}
+
+/// A collector only counts: where it points (a redirect) or what it answers (a manifest) is
+/// never read, the manifest comes from its own address.
+#[tokio::test]
+async fn a_collector_cannot_steer_where_the_manifest_is_read() {
+    let release = Release::small(|a| Key::new().sign(a));
+    let elsewhere = Release::small(|a| Key::new().sign(a));
+    let redirect: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            elsewhere.manifest
+        )
+        .into_boxed_str(),
+    );
+    let (collector, asked) = answering(redirect);
+    let (_dir, state) = state_in(Mode::Ask);
+    let found = update::check_with(&state, &release.manifest, Some(&collector))
+        .await
+        .unwrap();
+    assert!(found.is_some());
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the collector wasn't told");
+    assert!(release.requests.load(Ordering::SeqCst) > 0, "own manifest");
+    assert_eq!(
+        elsewhere.requests.load(Ordering::SeqCst),
+        0,
+        "the redirect was followed"
+    );
+}
+
+/// A collector that takes the request and never answers: given up on after 5 seconds, and
+/// the manifest read at its own address.
+#[tokio::test]
+async fn a_silent_collector_is_given_up_on_after_five_seconds() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    // Accepted and held open: no answer, no refusal.
+    std::thread::spawn(move || {
+        let mut streams = Vec::new();
+        for stream in listener.incoming().take(1) {
+            streams.push(stream.unwrap());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(40));
+    });
+    let release = Release::small(|a| Key::new().sign(a));
+    let (_dir, state) = state_in(Mode::Ask);
+    let started = std::time::Instant::now();
+    let found = update::check_with(&state, &release.manifest, Some(&silent))
+        .await
+        .unwrap()
+        .expect("a release");
+    let waited = started.elapsed();
+    assert_eq!(found.version, "9.0.0");
+    assert!(release.requests.load(Ordering::SeqCst) > 0);
+    assert!(
+        waited >= std::time::Duration::from_secs(4) && waited < std::time::Duration::from_secs(20),
+        "waited {waited:?}"
+    );
+}
+
+/// What the check says to the collector, as the collector reads it: this app by its
+/// User-Agent, and the check in the query.
+#[tokio::test]
+async fn the_check_names_this_app_to_the_collector() {
+    use std::io::{BufRead, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let collector = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut head = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+            head.push_str(&line);
+            line.clear();
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        head
+    });
+    let release = Release::small(|a| Key::new().sign(a));
+    let (_dir, state) = state_in(Mode::Ask);
+    update::check_with(&state, &release.manifest, Some(&collector))
+        .await
+        .unwrap();
+    let head = tokio::task::spawn_blocking(move || seen.join().unwrap())
+        .await
+        .unwrap()
+        .to_ascii_lowercase();
+    let app = format!(
+        "theca-computer/{} ({}; {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert!(
+        head.contains(&format!("user-agent: {}", app.to_ascii_lowercase())),
+        "{head}"
+    );
+    let request = head.lines().next().unwrap();
+    assert!(request.starts_with("get /v1/check/computer?"), "{request}");
+    for part in [
+        format!("version={}", env!("CARGO_PKG_VERSION")),
+        format!("os={}", std::env::consts::OS),
+        format!("arch={}", std::env::consts::ARCH),
+        "package=dev".to_owned(),
+        "new=dwm".to_owned(),
+    ] {
+        assert!(request.contains(&part), "{part}: {request}");
+    }
+}
+
+/// Never asked: with `off`, or without a collector to ask (an explicit manifest).
+#[tokio::test]
+async fn off_and_an_explicit_manifest_ask_no_collector() {
+    let release = Release::small(|a| Key::new().sign(a));
+    let (collector, asked) = answering("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n");
+    let (_dir, state) = state_in(Mode::Off);
+    // Asked for by hand, `off` reads the manifest as it is.
+    let found = update::check_with(&state, &release.manifest, Some(&collector)).await;
+    assert!(found.unwrap().is_some());
+    let (_dir, state) = state_in(Mode::Ask);
+    let found = update::check_with(&state, &release.manifest, None).await;
+    assert!(found.unwrap().is_some());
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the collector was asked");
+}
+
+#[cfg(target_os = "linux")]
+mod collector {
+    use super::*;
+    use common::Collector;
+
+    /// A check is counted, with what this build is and the first of its day, week and
+    /// month; the same day's next one, with none; and the manifest is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_is_counted_with_the_first_of_its_day_week_and_month() {
+        let release = Release::small(|a| Key::new().sign(a));
+        let collector = Collector::start(&release.manifest).await;
+        let (_dir, state) = state_in(Mode::Ask);
+        let found = update::check_with(&state, &release.manifest, Some(&collector.url))
+            .await
+            .unwrap()
+            .expect("a release");
+        assert_eq!(found.version, "9.0.0");
+        assert!(release.requests.load(Ordering::SeqCst) > 0, "no manifest");
+        let (component, version, os, arch, package, day, week, month): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+        ) = sqlx::query_as(
+            "SELECT component, version, os, arch, package, new_day, new_week, new_month
+             FROM check_count",
+        )
+        .fetch_one(&collector.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                component.as_str(),
+                version.as_str(),
+                os.as_str(),
+                arch.as_str()
+            ),
+            (
+                "computer",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        );
+        // A build with no THECA_PACKAGE is `dev`: one of the collector's packages.
+        assert_eq!(package, "dev");
+        assert!(day && week && month, "the first check is all three");
+
+        update::check_with(&state, &release.manifest, Some(&collector.url))
+            .await
+            .unwrap();
+        assert_eq!(
+            collector
+                .rows("SELECT sum(count)::bigint FROM check_count")
+                .await,
+            2
+        );
+        assert_eq!(
+            collector
+                .rows(
+                    "SELECT sum(count)::bigint FROM check_count
+                     WHERE NOT new_day AND NOT new_week AND NOT new_month"
+                )
+                .await,
+            1,
+            "the second check of the day has no flag"
+        );
+        collector.stop().await;
+    }
+
+    /// A collector that answered, even an error, counted that check: the next one isn't the
+    /// day's first. One that never answered didn't: the next is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn any_answer_counts_the_check_as_made_and_no_answer_doesnt() {
+        let release = Release::small(|a| Key::new().sign(a));
+        let collector = Collector::start(&release.manifest).await;
+
+        // No answer (nothing listens): the next check is still the first.
+        let (_dir, state) = state_in(Mode::Ask);
+        update::check_with(&state, &release.manifest, Some(&nothing_listens()))
+            .await
+            .unwrap();
+        update::check_with(&state, &release.manifest, Some(&collector.url))
+            .await
+            .unwrap();
+        assert_eq!(
+            collector
+                .rows("SELECT count(*) FROM check_count WHERE new_day AND new_week AND new_month")
+                .await,
+            1
+        );
+
+        // An error answer: the next check is no first.
+        let (_dir, state) = state_in(Mode::Ask);
+        let (error, _) =
+            answering("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        update::check_with(&state, &release.manifest, Some(&error))
+            .await
+            .unwrap();
+        update::check_with(&state, &release.manifest, Some(&collector.url))
+            .await
+            .unwrap();
+        assert_eq!(
+            collector
+                .rows(
+                    "SELECT count(*) FROM check_count
+                     WHERE NOT new_day AND NOT new_week AND NOT new_month"
+                )
+                .await,
+            1
+        );
+        collector.stop().await;
+    }
+
+    /// The CLI end to end: `theca status` tells the collector `THECA_STATS_URL` names, which
+    /// counts it; `--manifest` and `updates off` tell it nothing, and `off` reads no manifest.
+    #[cfg(feature = "self-update")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cli_asks_the_collector_unless_given_a_manifest_or_off() {
+        let release = Release::small(|a| Key::new().sign(a));
+        let collector = Collector::start(&release.manifest).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.sqlite");
+        let run = |args: Vec<String>| {
+            let state = state.clone();
+            let url = collector.url.clone();
+            tokio::task::spawn_blocking(move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                theca_with(&state, &args, &[("THECA_STATS_URL", url.as_str())])
+            })
+        };
+
+        // The default manifest (GitHub's, whatever it holds: not read here): counted.
+        let (code, _, err) = run(vec!["status".into()]).await.unwrap();
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(collector.rows("SELECT count(*) FROM check_count").await, 1);
+
+        // A manifest given: read as it is.
+        let given = vec![
+            "--manifest".into(),
+            release.manifest.clone(),
+            "status".into(),
+        ];
+        let (_, out, _) = run(given).await.unwrap();
+        assert!(out.starts_with("Theca 9.0.0 is available"), "{out}");
+        assert_eq!(collector.rows("SELECT count(*) FROM check_count").await, 1);
+
+        // Off: nothing asked, of either, the given manifest included.
+        let (code, _, err) = run(vec!["updates".into(), "off".into()]).await.unwrap();
+        assert_eq!(code, 0, "{err}");
+        let asked = release.requests.load(Ordering::SeqCst);
+        let given = vec![
+            "--manifest".into(),
+            release.manifest.clone(),
+            "status".into(),
+        ];
+        let (_, out, _) = run(given).await.unwrap();
+        assert!(!out.contains("is available"), "{out}");
+        let (_, out, _) = run(vec!["status".into()]).await.unwrap();
+        assert!(!out.contains("is available"), "{out}");
+        assert_eq!(
+            release.requests.load(Ordering::SeqCst),
+            asked,
+            "off read a manifest"
+        );
+        assert_eq!(collector.rows("SELECT count(*) FROM check_count").await, 1);
+        collector.stop().await;
+    }
 }

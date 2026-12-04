@@ -534,6 +534,10 @@ fn using_lists_the_environment_variables() {
         .collect();
     // The log's filter: tracing's, not clap's.
     variables.insert("RUST_LOG".into());
+    // The update check's collector: read where the check is made, not by clap.
+    variables.insert("THECA_STATS_URL".into());
+    // The service's unit sets it; the usage report reads it, not clap.
+    variables.insert("THECA_SERVICE".into());
     assert_eq!(using("Environment variables"), variables);
 }
 
@@ -603,4 +607,95 @@ fn using_shows_flags_the_commands_have() {
         }
     }
     assert!(checked >= 10, "only {checked} flags found in USING.md");
+}
+
+/// The app's client of a server says what it is (`theca-computer/<version> (<os>; <arch>)`):
+/// the server counts its signed-in clients by kind from that.
+#[tokio::test]
+async fn the_client_names_this_app_to_its_server() {
+    use std::io::{BufRead, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut head = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+            head.push_str(&line);
+            line.clear();
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        head
+    });
+    // Whatever the server answers: the request is what is read.
+    let _ = theca::ops::new_client(&url).unwrap().check_version().await;
+    let head = tokio::task::spawn_blocking(move || seen.join().unwrap())
+        .await
+        .unwrap();
+    let expected = format!(
+        "theca-computer/{} ({}; {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("user-agent: {}", expected.to_ascii_lowercase())),
+        "{head}"
+    );
+}
+
+/// `theca login` settles the usage statistics' question once: with `--no-statistics`, or
+/// without a terminal (a script, a pipe), the answer is no, and said; asked again, nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_answers_the_statistics_question_off_when_it_cant_ask() {
+    let w = world().await;
+    let password = || async {
+        w.admin
+            .create_app_password(&theca_common::api::CreateAppPassword {
+                name: "script".into(),
+                organization: None,
+                library: None,
+                read_only: false,
+            })
+            .await
+            .unwrap()
+            .password
+    };
+    let login = |state: &Path, token: String, flag: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_theca"));
+        c.arg("--state").arg(state).args(["login", &w.server.url]);
+        if flag {
+            c.arg("--no-statistics");
+        }
+        c.env("THECA_TOKEN", token)
+            .env("THECA_NO_KEYRING", "1")
+            .output()
+            .unwrap()
+    };
+    for flag in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.sqlite");
+        let out = login(&state, password().await, flag);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("Usage statistics: off"), "{said}");
+        assert!(
+            !said.contains("[y/N]"),
+            "no question without a terminal: {said}"
+        );
+        let s = theca::state::State::open(&state).unwrap();
+        assert_eq!(
+            theca::stats::choice(&s).unwrap(),
+            Some(theca::stats::Choice::Off)
+        );
+        assert_eq!(theca::stats::installation_id(&s).unwrap(), None);
+        // Signed in again: answered already, said no more.
+        let out = login(&state, password().await, flag);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(!said.contains("Usage statistics"), "{said}");
+    }
 }
