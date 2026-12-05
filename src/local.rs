@@ -552,6 +552,46 @@ mod tests {
         assert_eq!(scan.items.len(), 400);
     }
 
+    /// `hdiutil`, tried again every half second for 30 s while it says the
+    /// resource is busy (Spotlight and fseventsd open a volume just mounted
+    /// or written to: `couldn't eject "disk5" - Resource busy` failed this
+    /// test on a runner, theca/computer#150). What it said if it fails.
+    #[cfg(target_os = "macos")]
+    fn hdiutil(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let out = std::process::Command::new("hdiutil")
+                .args(args)
+                .output()
+                .unwrap();
+            if out.status.success() {
+                return Ok(());
+            }
+            let said = format!(
+                "hdiutil {args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let busy = said.contains("Resource busy") || said.contains("temporarily unavailable");
+            if !busy || std::time::Instant::now() > deadline {
+                return Err(said);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// A disk image attached at a folder, force-detached when dropped (a
+    /// failing assert included: the image would stay attached).
+    #[cfg(target_os = "macos")]
+    struct Attached(std::path::PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let _ = hdiutil(&["detach".as_ref(), "-force".as_ref(), self.0.as_os_str()]);
+        }
+    }
+
     /// B3: a disk mounted inside the folder is listed, not walked: unmounting
     /// it then deletes nothing (macOS: a disk image, no root needed).
     #[cfg(target_os = "macos")]
@@ -561,17 +601,6 @@ mod tests {
         let image = dir.path().join("disk.dmg");
         let mount = dir.path().join("pair/mounted");
         std::fs::create_dir_all(&mount).unwrap();
-        let hdiutil = |args: &[&std::ffi::OsStr]| {
-            let ok = std::process::Command::new("hdiutil")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                ok.status.success(),
-                "{}",
-                String::from_utf8_lossy(&ok.stderr)
-            );
-        };
         hdiutil(&[
             "create".as_ref(),
             "-size".as_ref(),
@@ -579,18 +608,19 @@ mod tests {
             "-fs".as_ref(),
             "HFS+".as_ref(),
             image.as_os_str(),
-        ]);
+        ])
+        .unwrap();
         hdiutil(&[
             "attach".as_ref(),
             "-nobrowse".as_ref(),
             "-mountpoint".as_ref(),
             mount.as_os_str(),
             image.as_os_str(),
-        ]);
+        ])
+        .unwrap();
+        let _attached = Attached(mount.clone());
         std::fs::write(mount.join("a.txt"), "on the other disk").unwrap();
-        let scan = scan(&dir.path().join("pair"));
-        hdiutil(&["detach".as_ref(), mount.as_os_str()]);
-        let scan = scan.unwrap();
+        let scan = scan(&dir.path().join("pair")).unwrap();
         assert_eq!(scan.elsewhere, ["mounted"]);
         assert!(scan.items.is_empty(), "{:?}", scan.items);
     }

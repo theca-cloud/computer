@@ -219,7 +219,7 @@ impl Provider {
 
     /// A served drive's own folder read ahead (once it is there), where the
     /// system hasn't listed it yet: what a start does, for the first clicks.
-    /// True once started, or not worth asking again.
+    /// True once it is over, or not worth asking again.
     pub fn read_ahead_drive(&self, uuid: Uuid) -> bool {
         let found = lock(&self.drives)
             .get(&uuid)
@@ -235,8 +235,12 @@ impl Provider {
         if pair.position.is_none() || !pair.path.is_dir() {
             return false;
         }
-        self.read_ahead(uuid, &item_id(uuid, None), &pair, &state);
-        true
+        let root = item_id(uuid, None);
+        self.read_ahead(uuid, &root, &pair, &state);
+        // Asked again, every tick, until the burst has read every folder (or
+        // gave up): one whose folders weren't on disk in time starts again
+        // (theca/computer#149).
+        self.preread.settled(&root)
     }
 
     /// A drive no longer listed (removed, or its engine ended).
@@ -1119,9 +1123,16 @@ fn read_ahead_now(
     let node = parse_id(container).and_then(|(_, node)| node);
     let below = match paths_below(state, pair, uuid, node.unwrap_or(pair.root)) {
         Ok(Some(below)) => below,
-        Ok(None) => return,
+        // Not below the drive: nothing to read, now or later.
+        Ok(None) => {
+            ahead.ended(container, true);
+            return;
+        }
+        // Counted as a burst that failed: the engine asks again a few times,
+        // not every tick for ever.
         Err(e) => {
             tracing::debug!("the folders below not found: {e}");
+            ahead.ended(container, false);
             return;
         }
     };
@@ -1132,10 +1143,13 @@ fn read_ahead_now(
     #[cfg(target_os = "macos")]
     if ahead.queue(job) {
         while let Some(job) = ahead.next() {
+            let root = job.root;
+            let mut all_read = true;
             for (id, path) in job.folders {
                 // A drive removed meanwhile: its folders aren't read.
                 if parse_id(&id).is_some_and(|(drive, _)| ahead.is_forgotten(drive)) {
                     ahead.read(&id, false);
+                    all_read = false;
                     continue;
                 }
                 // The folder may not be on disk yet: the system is still
@@ -1167,11 +1181,14 @@ fn read_ahead_now(
                     "read ahead"
                 );
                 ahead.read(&id, ok);
+                all_read &= ok;
             }
+            ahead.ended(&root, all_read);
         }
     }
+    // Nothing is read here: the read-ahead is over, for the engine's asks.
     #[cfg(not(target_os = "macos"))]
-    let _ = job;
+    ahead.ended(&job.root, true);
 }
 
 /// What Finder says of the drive while Theca isn't running.

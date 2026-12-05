@@ -107,6 +107,35 @@ async fn a_modification_wins_over_a_delete() {
     assert_eq!(remote["back.txt"].as_deref(), Some(&b"modified on a"[..]));
 }
 
+/// The first round that sees a deletion holds it, though the watcher said
+/// nothing (theca/computer#152): a file deleted while the client was stopped
+/// is trashed no sooner than the hold (2 s) after the client starts. The old
+/// rule trashed it in that first round; a slow machine only makes this one
+/// later, so the lower bound can't fail on one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_the_watcher_never_reported_is_held_before_it_is_trashed() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    a.write("kept.txt", "k");
+    w.converge(&[&a]).await;
+    assert!(w.remote(&w.library).await.contains_key("x.txt"));
+    a.stop().await;
+    std::fs::remove_file(a.path("x.txt")).unwrap();
+    let restarted = std::time::Instant::now();
+    a.restart();
+    eventually("the deletion trashed", || async {
+        !w.remote(&w.library).await.contains_key("x.txt")
+    })
+    .await;
+    let took = restarted.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(1900),
+        "trashed {took:?} after the restart: no round held it"
+    );
+    assert!(w.remote(&w.library).await.contains_key("kept.txt"));
+}
+
 /// Deletes go to the trash, and Undo brings them back.
 #[tokio::test(flavor = "multi_thread")]
 async fn deletes_can_be_undone() {

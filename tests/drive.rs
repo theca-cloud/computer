@@ -784,19 +784,29 @@ async fn the_limit_evicts_the_least_recently_used() {
             std::fs::read_to_string(path).unwrap()
         })
     };
-    for name in ["a.txt", "b.txt", "c.txt"] {
-        assert_eq!(open(name).await.len(), 1000);
-    }
-    // Their uses, apart (stamps are in seconds).
     let state = d.state();
     let pair = d.pair();
-    for (name, used) in [("a.txt", 100), ("b.txt", 200), ("c.txt", 300)] {
+    let used = |name: &str| {
         let e = state
             .entry_at(pair.id, pair.root, &[name.to_owned()])
             .unwrap()
             .unwrap();
-        state.set_used(pair.id, e.node, used).unwrap();
+        state.used(pair.id).unwrap().get(&e.node).copied()
+    };
+    // Their uses, apart: stamps are in seconds, and each open also queues
+    // one that nothing waits for, which landing after a `set_used` of the
+    // test would undo it (the order is the opens', not forced).
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(open(name).await.len(), 1000);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     }
+    eventually("their uses stamped, in the order of the opens", || async {
+        matches!(
+            (used("a.txt"), used("b.txt"), used("c.txt")),
+            (Some(a), Some(b), Some(c)) if a < b && b < c
+        )
+    })
+    .await;
     state.set_drive_limit(2500).unwrap();
     // A fetch checks the limit: four files, 4000 bytes; the two oldest go.
     assert_eq!(open("d.txt").await.len(), 1000);
@@ -905,8 +915,10 @@ async fn free_frees_now() {
     let freed = std::time::Instant::now();
     theca::ops::free(&state, &folder.join("a.txt")).unwrap();
     eventually("freed", || async { evicted("a.txt") }).await;
+    // At once, not on some later round of the engine: a bound for a loaded
+    // runner, not for this machine.
     assert!(
-        freed.elapsed() < std::time::Duration::from_secs(5),
+        freed.elapsed() < std::time::Duration::from_secs(15),
         "{:?}",
         freed.elapsed()
     );

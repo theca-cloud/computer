@@ -32,9 +32,10 @@ const RETRY: Duration = Duration::from_secs(5);
 /// How long a node changed by this client is checked against the server
 /// before a remote state about it is believed (it may predate the change).
 const RECENT: Duration = Duration::from_secs(60);
-/// Local deletions wait until the folder has been this quiet: `rm -rf`
-/// deletes the files before their folder, and a round in between would trash
-/// them one by one (or at all, when the folder is the pair's root).
+/// Local deletions wait until they have been held this long (from the first
+/// round that saw them) and the folder has been this quiet: `rm -rf` deletes
+/// the files before their folder, and a round in between would trash them one
+/// by one (or at all, when the folder is the pair's root). See `Holds`.
 const QUIET: Duration = Duration::from_secs(2);
 /// ... but no longer than this: a folder never quiet (a log written every
 /// second) would hold them forever.
@@ -217,7 +218,10 @@ fn stopped(state_path: &Path, account: i64, e: &EngineError) -> Result<(), State
 /// The account's app password was refused, or is gone from the keychain:
 /// nothing runs until a new login.
 fn sign_out(state: &State, account: &Account, why: &str) -> Result<(), StateError> {
-    state.set_signed_out(account.id)?;
+    // The notice first: a signed-out account with no notice is the silent
+    // failure `Sync client` warns about, and something reading the flag then
+    // the notices (the app, a test) could meet exactly that between the two
+    // writes (theca/computer#99).
     state.notify(
         Some(account.id),
         None,
@@ -229,6 +233,7 @@ fn sign_out(state: &State, account: &Account, why: &str) -> Result<(), StateErro
         ),
         None,
     )?;
+    state.set_signed_out(account.id)?;
     for p in state.pairs()?.iter().filter(|p| p.account == account.id) {
         state.set_activity(p.id, "signed out", false)?;
     }
@@ -259,8 +264,8 @@ struct Follower {
     /// The ignored folders each pair's last scan skipped: what the watcher
     /// hears below them starts no round.
     skipped: Skipped,
-    /// Pairs whose deletions wait for their folder to be quiet, since when.
-    deletions_held: HashMap<i64, Instant>,
+    /// The local deletions each pair's rounds hold back before trashing them.
+    holds: Holds,
     /// Nodes this client changed lately, per pair.
     recent: HashMap<i64, HashMap<Uuid, Instant>>,
     /// Each running pair's folder held open (its rename is followed) and its
@@ -400,7 +405,7 @@ async fn follow(
         full_at: HashMap::new(),
         heard_at: Heard::default(),
         skipped: Skipped::default(),
-        deletions_held: HashMap::new(),
+        holds: Holds::default(),
         recent: HashMap::new(),
         roots: HashMap::new(),
         watchers: HashMap::new(),
@@ -521,17 +526,13 @@ impl Follower {
         self.dirty.insert(pair);
     }
 
-    /// Whether the pair's local deletions may go to the trash now.
-    fn may_trash(&self, pair: i64) -> bool {
+    /// How long ago the pair's watcher last reported a change (`None`: never).
+    fn quiet(&self, pair: i64) -> Option<Duration> {
         self.heard_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pair)
-            .is_none_or(|at| at.elapsed() >= QUIET)
-            || self
-                .deletions_held
-                .get(&pair)
-                .is_some_and(|since| since.elapsed() >= QUIET_AT_MOST)
+            .map(Instant::elapsed)
     }
 
     /// A pair's library is there (again): a pair its absence stopped runs,
@@ -905,7 +906,8 @@ impl Follower {
                 self.served.insert(p.id, (uuid, active));
             }
             // The drive's own folder read ahead once it is in the domain
-            // (asked again every tick until then): the first clicks.
+            // (asked again every tick until the read-ahead is over, a burst
+            // that left folders unread included): the first clicks.
             if active && !self.read_ahead.contains(&p.id) && self.provider.read_ahead_drive(uuid) {
                 self.read_ahead.insert(p.id);
             }
@@ -1502,12 +1504,7 @@ impl Follower {
                 self.dirty.insert(back.id);
             }
         }
-        let due: Vec<i64> = self
-            .deletions_held
-            .keys()
-            .copied()
-            .filter(|p| self.may_trash(*p))
-            .collect();
+        let due = self.holds.due(Instant::now(), |pair| self.quiet(pair));
         self.dirty.extend(due);
         let dirty: Vec<i64> = self.dirty.drain().collect();
         for id in dirty {
@@ -1515,9 +1512,12 @@ impl Follower {
                 break;
             }
             let Some(p) = self.state.pair(id)?.map(|p| self.local_side(p)) else {
+                // A pair removed holds nothing.
+                self.holds.forget(id);
                 continue;
             };
             if p.paused || p.stop.is_some() {
+                self.holds.forget(id);
                 continue;
             }
             let Some(&announced) = self.announced.get(&p.library) else {
@@ -1647,17 +1647,20 @@ impl Follower {
                 plan = planned(&scan);
             }
         }
-        let held = !self.may_trash(p.id)
-            && plan
-                .actions
-                .iter()
-                .any(|a| matches!(a, Action::RemoteTrash { .. }));
+        let trashes: HashSet<Uuid> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::RemoteTrash { node } => Some(*node),
+                _ => None,
+            })
+            .collect();
+        let held = self
+            .holds
+            .hold(p.id, trashes, self.quiet(p.id), Instant::now());
         if held {
             plan.actions
                 .retain(|a| !matches!(a, Action::RemoteTrash { .. }));
-            self.deletions_held.entry(p.id).or_insert_with(Instant::now);
-        } else {
-            self.deletions_held.remove(&p.id);
         }
         #[cfg(any(target_os = "linux", windows))]
         let busy = self.mounts.get(&p.id).map(|m| &m.busy);
@@ -1888,6 +1891,86 @@ fn heard(heard_at: &Heard, pair: i64) {
         .insert(pair, Instant::now());
 }
 
+/// The deletions a pair's rounds hold back before they trash them
+/// (theca/computer#152): `rm -rf` deletes the files before their folder, and
+/// on macOS the watcher reports it late, so a round started by something
+/// else (the feed) found the folder quiet while the delete was still going,
+/// and trashed the files it saw gone one by one, then the folder.
+#[derive(Default)]
+struct Holds(HashMap<i64, Hold>);
+
+struct Hold {
+    /// When a round first held one of them: `QUIET_AT_MOST` counts from here.
+    first: Instant,
+    /// When a round last saw a deletion it hadn't held yet: `QUIET` counts
+    /// from here.
+    since: Instant,
+    /// What the last round planned to trash.
+    nodes: HashSet<Uuid>,
+}
+
+impl Holds {
+    /// Whether a round that plans to trash `nodes` of `pair` must hold them
+    /// back (`quiet`: how long ago the watcher last reported a change, `None`
+    /// when never). The round that first sees a deletion always holds it,
+    /// whatever the watcher has said, and so does one that sees a deletion
+    /// the hold hasn't held yet, whatever the age of the hold: that one may
+    /// be half done. Held back until `trash_due`.
+    fn hold(
+        &mut self,
+        pair: i64,
+        nodes: HashSet<Uuid>,
+        quiet: Option<Duration>,
+        now: Instant,
+    ) -> bool {
+        if nodes.is_empty() {
+            self.0.remove(&pair);
+            return false;
+        }
+        let Some(hold) = self.0.get_mut(&pair) else {
+            let hold = Hold {
+                first: now,
+                since: now,
+                nodes,
+            };
+            self.0.insert(pair, hold);
+            return true;
+        };
+        if !nodes.is_subset(&hold.nodes) {
+            hold.since = now;
+        }
+        hold.nodes = nodes;
+        if trash_due(now - hold.since, now - hold.first, quiet) {
+            self.0.remove(&pair);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The pairs whose hold has run its time: a round for each trashes.
+    fn due(&self, now: Instant, quiet: impl Fn(i64) -> Option<Duration>) -> Vec<i64> {
+        self.0
+            .iter()
+            .filter(|(pair, h)| trash_due(now - h.since, now - h.first, quiet(**pair)))
+            .map(|(pair, _)| *pair)
+            .collect()
+    }
+
+    /// A pair removed, paused or stopped holds nothing.
+    fn forget(&mut self, pair: i64) {
+        self.0.remove(&pair);
+    }
+}
+
+/// Whether a hold has run its time: `QUIET` since its last new deletion and
+/// the folder `QUIET` quiet (`quiet`: `None` when the watcher never said
+/// anything), or `QUIET_AT_MOST` since its first: a folder never quiet (a log
+/// written every second) doesn't hold them for ever.
+fn trash_due(since: Duration, first: Duration, quiet: Option<Duration>) -> bool {
+    first >= QUIET_AT_MOST || (since >= QUIET && quiet.is_none_or(|q| q >= QUIET))
+}
+
 /// `1 item`, `3 items`.
 pub fn plural(n: usize, what: &str) -> String {
     if n == 1 {
@@ -1958,6 +2041,131 @@ mod tests {
         assert!(!below_skipped(&skipped, 1, &paths(&["node_modules2/x.js"])));
         assert!(!below_skipped(&skipped, 1, &[]));
         assert!(!below_skipped(&skipped, 2, &paths(&["node_modules/x.js"])));
+    }
+
+    fn nodes(ids: &[u128]) -> HashSet<Uuid> {
+        ids.iter().map(|n| Uuid::from_u128(*n)).collect()
+    }
+
+    /// A deletion is trashed only once a round has held it for `QUIET` and the
+    /// folder was quiet that long, or the hold reached `QUIET_AT_MOST`
+    /// (theca/computer#152): the first round that sees it never trashes, even
+    /// when the watcher has said nothing (macOS reports a delete late, and a
+    /// round started by the feed found the folder quiet in the middle of an
+    /// `rm -rf`).
+    #[test]
+    fn a_deletion_is_held_by_the_first_round_that_sees_it() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        // Seen for the first time: held, whether the watcher said something
+        // long ago, just now, or never.
+        for quiet in [None, Some(s(60)), Some(s(0))] {
+            assert!(Holds::default().hold(1, nodes(&[1]), quiet, t));
+        }
+        let mut holds = Holds::default();
+        assert!(holds.hold(1, nodes(&[1]), None, t));
+        // Held, but not for long enough, or the folder isn't quiet yet.
+        assert!(holds.hold(1, nodes(&[1]), None, t + s(1)));
+        assert!(holds.hold(1, nodes(&[1]), Some(s(1)), t + s(10)));
+        // Held long enough, and quiet (or the watcher said nothing at all):
+        // trashed, and the hold is over.
+        assert!(!holds.hold(1, nodes(&[1]), Some(s(2)), t + s(10)));
+        assert!(holds.due(t + s(10), |_| None).is_empty());
+        // Never quiet: the hold ends at its limit.
+        let mut holds = Holds::default();
+        assert!(holds.hold(1, nodes(&[1]), Some(s(0)), t));
+        assert!(holds.hold(1, nodes(&[1]), Some(s(0)), t + s(29)));
+        assert!(!holds.hold(1, nodes(&[1]), Some(s(0)), t + s(30)));
+    }
+
+    /// A deletion first seen by a round the hold of another woke is held
+    /// too, whatever the age of that hold: it may be half done (`a.txt`
+    /// deleted, then `rm -rf big/` two seconds later).
+    #[test]
+    fn a_deletion_the_hold_hasnt_held_yet_starts_its_clock() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        let mut holds = Holds::default();
+        assert!(holds.hold(1, nodes(&[1]), None, t));
+        // The hold of `1` is due, and the round it wakes sees `2`, new.
+        assert_eq!(holds.due(t + s(2), |_| None), [1]);
+        assert!(holds.hold(1, nodes(&[1, 2]), None, t + s(2)));
+        // `2` isn't done being deleted: a third, new, again.
+        assert!(holds.hold(1, nodes(&[1, 2, 3]), None, t + s(3)));
+        assert!(holds.due(t + s(4), |_| None).is_empty());
+        assert!(holds.hold(1, nodes(&[1, 2, 3]), None, t + s(4)));
+        // Two seconds without a new one: all go.
+        assert_eq!(holds.due(t + s(5), |_| None), [1]);
+        assert!(!holds.hold(1, nodes(&[1, 2, 3]), None, t + s(5)));
+        // The cap still counts from the first, however many were new.
+        let mut holds = Holds::default();
+        assert!(holds.hold(1, nodes(&[1]), Some(s(0)), t));
+        for n in 1..=14 {
+            assert!(holds.hold(1, nodes(&[1, 100 + n]), Some(s(0)), t + s(2 * n as u64)));
+        }
+        assert!(!holds.hold(1, nodes(&[1, 200]), Some(s(0)), t + s(30)));
+    }
+
+    /// What is no longer to be trashed (a file restored) doesn't restart the
+    /// clock, and a pair with nothing to trash, or gone, holds nothing.
+    #[test]
+    fn a_hold_ends_with_its_deletions_or_its_pair() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        let mut holds = Holds::default();
+        assert!(holds.hold(1, nodes(&[1, 2]), None, t));
+        // `2` restored: `1` alone is no new deletion.
+        assert!(!holds.hold(1, nodes(&[1]), None, t + s(2)));
+        // Nothing left to trash: the hold is gone, a later deletion is new.
+        assert!(holds.hold(1, nodes(&[1]), None, t + s(3)));
+        assert!(!holds.hold(1, HashSet::new(), None, t + s(4)));
+        assert!(holds.hold(1, nodes(&[1]), None, t + s(5)));
+        // A pair removed, paused or stopped is forgotten, and wakes nothing.
+        holds.forget(1);
+        assert!(holds.due(t + s(60), |_| None).is_empty());
+        // Pairs are held apart.
+        assert!(holds.hold(1, nodes(&[1]), None, t));
+        assert!(holds.hold(2, nodes(&[1]), None, t + s(1)));
+        assert_eq!(holds.due(t + s(2), |_| None), [1]);
+    }
+
+    /// An account seen signed out always has its notice (theca/computer#99):
+    /// the flag was written before the notice, and whoever read the flag
+    /// then the notices (the app's tray, tests/keychain.rs) could find none.
+    /// A race, so a sweep: a reader polling the flag against `sign_out`.
+    #[test]
+    fn a_signed_out_account_always_has_its_notice() {
+        for round in 0..2000 {
+            let state = std::sync::Arc::new(State::memory().unwrap());
+            let id = state
+                .save_account(&Account {
+                    id: 0,
+                    instance: "https://x".into(),
+                    uuid: Uuid::now_v7(),
+                    email: "a@x".into(),
+                    device: "d".into(),
+                    password: crate::state::Password::InState("p".into()),
+                    default_folder: "/tmp".into(),
+                    new_libraries: Default::default(),
+                    auto_sync_limit: 0,
+                    signed_out: false,
+                })
+                .unwrap();
+            let account = state.accounts().unwrap().remove(0);
+            assert_eq!(account.id, id);
+            let signing = {
+                let state = state.clone();
+                std::thread::spawn(move || sign_out(&state, &account, "refused").unwrap())
+            };
+            while !state.accounts().unwrap()[0].signed_out {
+                std::thread::yield_now();
+            }
+            assert!(
+                !state.notices().unwrap().is_empty(),
+                "round {round}: signed out, with no notice"
+            );
+            signing.join().unwrap();
+        }
     }
 
     /// C16: an engine stopped by an error says so, once however often.

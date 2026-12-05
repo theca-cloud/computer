@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.1] - 2026-12-05
+
+### Fixes
+
+- A deleted folder reaches the trash as one entry, a Mac drive misses no change, and the flaky tests steady
+
 ## [1.6.0] - 2026-12-04
 
 ### Features

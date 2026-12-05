@@ -1221,8 +1221,14 @@ impl State {
     /// system asking from an older anchor (restored) still learns of them.
     pub fn changes_since(&self, pair: i64, anchor: i64) -> Result<(Vec<Entry>, Vec<Uuid>, i64)> {
         let db = self.db();
+        // One read transaction, so one snapshot (WAL): the engine stamps
+        // through a connection of its own, and a stamp committed between the
+        // three reads would be covered by the counter returned yet missing
+        // from the entries, so the system would never be told of it
+        // (theca/computer#151).
+        let tx = db.unchecked_transaction()?;
         let changed = {
-            let mut query = db.prepare(&format!(
+            let mut query = tx.prepare(&format!(
                 "SELECT {ENTRY} FROM entry WHERE pair = ?1 AND seq > ?2"
             ))?;
             let rows = query.query_map(params![pair, anchor], entry_row)?;
@@ -1230,11 +1236,11 @@ impl State {
         };
         let gone = {
             let mut query =
-                db.prepare("SELECT node FROM entry_gone WHERE pair = ?1 AND seq > ?2")?;
+                tx.prepare("SELECT node FROM entry_gone WHERE pair = ?1 AND seq > ?2")?;
             let rows = query.query_map(params![pair, anchor], |r| Ok(uuid(r.get(0)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let now = db.query_row("SELECT seq FROM pair WHERE id = ?1", [pair], |r| r.get(0))?;
+        let now = tx.query_row("SELECT seq FROM pair WHERE id = ?1", [pair], |r| r.get(0))?;
         Ok((changed, gone, now))
     }
 
@@ -1953,6 +1959,49 @@ mod tests {
             2,
             "asked again"
         );
+    }
+
+    /// A Mac drive's changes are read while the engine stamps them through
+    /// another connection (theca/computer#151): every entry stamped at or
+    /// below a counter `changes_since` returned was in what it returned, or
+    /// in an earlier answer. The three reads outside one transaction left
+    /// out an entry stamped between them, while the counter covered it. A
+    /// race, so a sweep: a thousand stamps against a reader never pausing.
+    #[test]
+    fn changes_since_loses_nothing_stamped_meanwhile() {
+        const STAMPED: u128 = 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let writer = State::open(&path).unwrap();
+        let pair = pair(&writer);
+        let reader = State::open(&path).unwrap();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stamping = {
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                for n in 0..STAMPED {
+                    let e = Entry {
+                        node: Uuid::from_u128(1000 + n),
+                        ..entry()
+                    };
+                    writer.stamp(pair, &e).unwrap();
+                }
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let (mut anchor, mut seen) = (0, HashSet::new());
+        loop {
+            // Read before the call: one more answer comes after the end.
+            let done = finished.load(std::sync::atomic::Ordering::SeqCst);
+            let (changed, _, now) = reader.changes_since(pair, anchor).unwrap();
+            seen.extend(changed.into_iter().map(|e| e.node));
+            anchor = now;
+            if done {
+                break;
+            }
+        }
+        stamping.join().unwrap();
+        assert_eq!(seen.len() as u128, STAMPED, "entries never reported");
     }
 
     /// A new state opened by several processes at once (the app, a `theca`

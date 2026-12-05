@@ -6,6 +6,10 @@ name: theca-computer
 services:
   postgres:
     image: postgres:18
+    # Every scenario runs at once, each with a server and a database of its
+    # own: with the default 100 connections the suite sits at the limit and a
+    # slow machine fails some with "too many clients" (theca/computer#158).
+    command: postgres -c max_connections=300
     environment:
       POSTGRES_USER: theca
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}

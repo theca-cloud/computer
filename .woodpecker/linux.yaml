@@ -33,8 +33,11 @@ services:
       POSTGRES_USER: theca
       POSTGRES_PASSWORD: theca
       POSTGRES_DB: theca
-      # The server refuses other collations.
-      POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8
+      # The server refuses other collations. And every scenario runs at once, each with a
+      # server and a database of its own: with the default 100 connections the suite sits at
+      # the limit, and five failed with "too many clients" (theca/computer#158). (initdb's
+      # own -c: a service's `command` isn't in Woodpecker's schema; tried, it gives 300.)
+      POSTGRES_INITDB_ARGS: --locale-provider=builtin --builtin-locale=C.UTF-8 -c max_connections=300
 
   # The error tracker the error reports are tried against: a real GlitchTip, with a Postgres of
   # its own. Services start together and can't wait for each other: GlitchTip waits for its
