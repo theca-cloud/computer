@@ -73,7 +73,7 @@ fn a_closed_pipe_stops_the_command() {
     let sleep = command_of(child.id(), "sleep");
     assert!(running(sleep));
     drop(pipe);
-    let status = ended(&mut child, Duration::from_secs(3));
+    let status = ended(&mut child, Duration::from_secs(15));
     assert_eq!(status.code(), Some(143), "SIGTERM's default");
     assert!(!running(sleep));
 }
@@ -87,7 +87,7 @@ fn silence_stops_the_command() {
     let started = Instant::now();
     let (mut child, pipe) = script(2, 5, &["sleep", "600"]);
     let sleep = command_of(child.id(), "sleep");
-    let status = ended(&mut child, Duration::from_secs(6));
+    let status = ended(&mut child, Duration::from_secs(20));
     assert_eq!(status.code(), Some(143));
     assert!(
         started.elapsed() >= Duration::from_secs(2),
@@ -109,7 +109,7 @@ fn beats_keep_the_command_alive() {
     assert!(child.try_wait().unwrap().is_none(), "stopped while beating");
     assert!(running(sleep));
     drop(pipe);
-    assert_eq!(ended(&mut child, Duration::from_secs(3)).code(), Some(143));
+    assert_eq!(ended(&mut child, Duration::from_secs(15)).code(), Some(143));
 }
 
 /// A command ignoring SIGTERM is killed once the grace passed; with no grace,
@@ -129,7 +129,7 @@ fn a_command_ignoring_sigterm_is_killed_after_the_grace() {
     std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
     let started = Instant::now();
     drop(child.stdin.take());
-    let status = ended(&mut child, Duration::from_secs(6));
+    let status = ended(&mut child, Duration::from_secs(20));
     assert_eq!(status.code(), Some(137), "SIGKILL");
     assert!(
         started.elapsed() >= Duration::from_secs(2),
@@ -139,14 +139,53 @@ fn a_command_ignoring_sigterm_is_killed_after_the_grace() {
     let (mut child, pipe) = script(10, 0, &["sleep", "600"]);
     command_of(child.id(), "sleep");
     drop(pipe);
-    assert_eq!(ended(&mut child, Duration::from_secs(2)).code(), Some(137));
+    assert_eq!(ended(&mut child, Duration::from_secs(12)).code(), Some(137));
+}
+
+/// The grace is seconds of the clock, not turns of a loop: with a `sleep`
+/// that takes half a second (a forked `sleep` on a loaded macOS runner took
+/// that long), the kill still comes at the grace, not 5 times later
+/// (theca/computer#150). Counted in turns of 0.1 s, a grace of 3 would end
+/// after at least 30 turns of 0.5 s.
+#[test]
+fn the_grace_is_seconds_not_turns() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("sleep");
+    std::fs::write(&slow, "#!/bin/sh\nexec /bin/sleep 0.5\n").unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    // The command's own loop uses the real `sleep`, as the script's turns
+    // are what is slow.
+    let stubborn = r#"trap "" TERM; echo ready; while :; do /bin/sleep 1; done"#;
+    let mut child = Command::new("bash")
+        .arg(child_script())
+        .args(["10", "3", "-", "bash", "-c", stubborn])
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0u8; 6];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut ready).unwrap();
+    let started = Instant::now();
+    drop(child.stdin.take());
+    let status = ended(&mut child, Duration::from_secs(40));
+    assert_eq!(status.code(), Some(137), "SIGKILL");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(3), "before the grace: {took:?}");
+    assert!(took < Duration::from_secs(10), "a counted grace: {took:?}");
 }
 
 /// A command ending by itself: the script exits at once, with its status.
 #[test]
 fn a_command_ending_by_itself_ends_the_script() {
     let (mut child, pipe) = script(10, 5, &["sh", "-c", "exit 7"]);
-    assert_eq!(ended(&mut child, Duration::from_secs(2)).code(), Some(7));
+    assert_eq!(ended(&mut child, Duration::from_secs(12)).code(), Some(7));
     drop(pipe);
 }
 
@@ -188,7 +227,7 @@ fn stopping_says_how_a_command_ended() {
         bash.args(["-c", stubborn, "bash"]).arg(&ready);
     });
     assert!(
-        within(Duration::from_secs(5), || ready.exists()),
+        within(Duration::from_secs(15), || ready.exists()),
         "its trap"
     );
     assert_eq!(tended.stop(), Ended::Killed);
@@ -196,7 +235,7 @@ fn stopping_says_how_a_command_ended() {
     let mut tended = Tended::start(Path::new("sh"), 5, None, |sh| {
         sh.args(["-c", "exit 7"]);
     });
-    assert!(within(Duration::from_secs(2), || tended.ended().is_some()));
+    assert!(within(Duration::from_secs(12), || tended.ended().is_some()));
     assert_eq!(tended.ended(), Some(Ended::Exited(7)));
 }
 

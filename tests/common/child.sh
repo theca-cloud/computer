@@ -25,7 +25,13 @@ child=$!
     while read -r -t "$silence" _; do :; done
     if [ "$grace" -gt 0 ]; then
         kill -TERM "$child" 2>/dev/null
-        for _ in $(seq "$((grace * 10))"); do
+        # The grace is seconds of the clock, not turns of a loop: each turn
+        # forks a `sleep`, which on a loaded macOS runner took far longer
+        # than 0.1 s, so a counted grace of 10 s outlived the test's wait
+        # (theca/computer#150). SECONDS ticks in whole seconds (macOS's bash
+        # 3.2 has no finer clock): one more, so it is never shorter.
+        end=$((SECONDS + grace + 1))
+        while [ "$SECONDS" -lt "$end" ]; do
             kill -0 "$child" 2>/dev/null || exit 0
             sleep 0.1
         done

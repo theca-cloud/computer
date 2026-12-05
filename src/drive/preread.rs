@@ -27,6 +27,9 @@ pub const CAP: usize = 300;
 /// reads (a `List`, a moment after): those asks start nothing, or one click
 /// would walk the whole library.
 const OURS_FOR: Duration = Duration::from_secs(3);
+/// How many bursts from one folder may leave a folder unread before it is
+/// given up on (a folder the system never lists would be tried for ever).
+const ATTEMPTS: usize = 3;
 
 /// The folders below `from` (a node of the pair's), breadth first, down to
 /// `depth` levels, `cap` at most: each with its names from `from`.
@@ -150,6 +153,12 @@ struct Seen {
     done: HashSet<String>,
     /// Folders a read-ahead started from (listed by the system), this run.
     started: HashSet<String>,
+    /// Folders a read-ahead started from, whose burst ended with a folder
+    /// not read (not on disk in time): how many times, this run.
+    failed: HashMap<String, usize>,
+    /// Folders read ahead as far as they will be, this run: every folder
+    /// below read, nothing below, or given up on after `ATTEMPTS`.
+    settled: HashSet<String>,
 }
 
 /// What was read ahead, and what the app is reading now: one per process.
@@ -182,7 +191,11 @@ impl PreRead {
         seen.expire();
         // Nothing below yet (the drive's entries not loaded, or no folder):
         // nothing is started, so that a later listing tries again.
-        if below.is_empty() || seen.ours.contains_key(root) || seen.started.contains(root) {
+        if below.is_empty() {
+            seen.settled.insert(root.to_owned());
+            return None;
+        }
+        if seen.ours.contains_key(root) || seen.started.contains(root) {
             return None;
         }
         seen.started.insert(root.to_owned());
@@ -190,6 +203,9 @@ impl PreRead {
             .into_iter()
             .filter(|(id, _)| !seen.done.contains(id))
             .collect();
+        if folders.is_empty() {
+            seen.settled.insert(root.to_owned());
+        }
         // Said before they are read: their asks arrive while they are.
         for (id, _) in &folders {
             seen.ours.insert(id.clone(), None);
@@ -210,6 +226,30 @@ impl PreRead {
         } else {
             seen.ours.remove(id);
         }
+    }
+
+    /// A burst from `root` ended, with every folder read or not. Not: its
+    /// root may start another (the folders read stay read), up to `ATTEMPTS`
+    /// bursts; a read-ahead that ended once and for all is `settled`.
+    pub fn ended(&self, root: &str, all_read: bool) {
+        let mut seen = lock(&self.seen);
+        if all_read {
+            seen.settled.insert(root.to_owned());
+            return;
+        }
+        let failed = seen.failed.entry(root.to_owned()).or_default();
+        *failed += 1;
+        if *failed >= ATTEMPTS {
+            seen.settled.insert(root.to_owned());
+        } else {
+            seen.started.remove(root);
+        }
+    }
+
+    /// Whether the read-ahead from `root` is over for this run: asked again
+    /// (by the engine, every tick) until it is.
+    pub fn settled(&self, root: &str) -> bool {
+        lock(&self.seen).settled.contains(root)
     }
 
     /// The burst to run, if none runs: false when one does, which takes this
@@ -310,6 +350,54 @@ mod tests {
         // Failed: listed by the system later, it starts one.
         ahead.read("id-b", false);
         assert!(ahead.plan("id-b", folders(&["y"])).is_some());
+    }
+
+    /// A burst that left a folder unread (not on disk in time) frees its root
+    /// to start another, which reads only what was left; a burst that read
+    /// every folder ends the read-ahead (theca/computer#149).
+    #[test]
+    fn a_burst_with_a_folder_unread_is_tried_again() {
+        let ahead = PreRead::default();
+        ahead.plan("root", folders(&["a", "b"])).unwrap();
+        ahead.read("id-a", true);
+        ahead.read("id-b", false);
+        ahead.ended("root", false);
+        assert!(!ahead.settled("root"));
+        assert!(ahead.wanted("root"));
+        let again = ahead.plan("root", folders(&["a", "b"])).unwrap();
+        assert_eq!(again.folders, folders(&["b"]), "only what was left");
+        ahead.read("id-b", true);
+        ahead.ended("root", true);
+        assert!(ahead.settled("root"));
+        assert_eq!(ahead.plan("root", folders(&["a", "b"])), None);
+    }
+
+    /// A folder the system never lists is given up on, not tried for ever.
+    #[test]
+    fn a_burst_that_keeps_failing_is_given_up() {
+        let ahead = PreRead::default();
+        for attempt in 1..=ATTEMPTS {
+            assert!(!ahead.settled("root"), "attempt {attempt}");
+            ahead.plan("root", folders(&["a"])).unwrap();
+            ahead.read("id-a", false);
+            ahead.ended("root", false);
+        }
+        assert!(ahead.settled("root"));
+    }
+
+    /// Nothing below a folder, or everything below read already: over, for
+    /// the engine asking every tick.
+    #[test]
+    fn nothing_left_to_read_is_over() {
+        let ahead = PreRead::default();
+        assert!(!ahead.settled("flat"));
+        assert_eq!(ahead.plan("flat", Vec::new()), None);
+        assert!(ahead.settled("flat"));
+        ahead.plan("root", folders(&["a"])).unwrap();
+        ahead.read("id-a", true);
+        ahead.ended("root", true);
+        assert_eq!(ahead.plan("other", folders(&["a"])), None);
+        assert!(ahead.settled("other"));
     }
 
     /// One burst at a time; the newest asked meanwhile replaces the older,

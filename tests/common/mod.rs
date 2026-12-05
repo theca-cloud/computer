@@ -195,7 +195,10 @@ impl Tended {
         self.pipe.lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(not(unix))]
         let _ = self.child.kill();
-        let deadline = Instant::now() + Duration::from_secs(u64::from(self.grace) + 10);
+        // The slack covers a loaded runner: on macOS the script's own waits
+        // (a forked `sleep` per turn) took far longer than they say
+        // (theca/computer#150).
+        let deadline = Instant::now() + Duration::from_secs(u64::from(self.grace) + 30);
         loop {
             if let Some(ended) = self.ended() {
                 return if cfg!(unix) { ended } else { Ended::Killed };

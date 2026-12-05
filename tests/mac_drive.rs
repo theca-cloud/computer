@@ -41,16 +41,75 @@ fn materializing(command: &[&str]) -> Output {
     Command::new(helper).args(command).output().unwrap()
 }
 
+/// What a check answered when it didn't get what it looks for, once for each
+/// different answer: the checks swallow errors, so `eventually` can only say
+/// "never happened", and a scenario that fails on a runner says why in its
+/// output (theca/computer#129).
+fn say(what: &str, answer: String) {
+    static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    match said.iter_mut().find(|(w, _)| w == what) {
+        Some((_, last)) if *last == answer => {}
+        Some((_, last)) => {
+            println!("{what}: {answer}");
+            *last = answer;
+        }
+        None => {
+            println!("{what}: {answer}");
+            said.push((what.to_owned(), answer));
+        }
+    }
+}
+
 /// Listed but not downloaded (`SF_DATALESS`), seen without reading it.
 fn dataless(path: &Path) -> Option<bool> {
     let out = materializing(&["stat", "-f", "%Xf", &path.to_string_lossy()]);
-    let flags = u32::from_str_radix(String::from_utf8_lossy(&out.stdout).trim(), 16).ok()?;
-    Some(flags & 0x4000_0000 != 0)
+    let flags = u32::from_str_radix(String::from_utf8_lossy(&out.stdout).trim(), 16).ok();
+    if flags.is_none() {
+        say(
+            &format!("stat of {}", path.display()),
+            format!(
+                "{:?}, stdout {:?}, stderr {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        );
+    }
+    Some(flags? & 0x4000_0000 != 0)
 }
 
+/// What the file holds: "" when it can't be read, the error said once.
 fn read(path: &Path) -> String {
     let out = materializing(&["cat", &path.to_string_lossy()]);
+    if !out.status.success() {
+        say(
+            &format!("reading {}", path.display()),
+            format!(
+                "{:?}, stderr {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        );
+    }
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `theca remove <library>` until it goes through: right after an upload or
+/// a delete made in the drive it may say "try again once online" (-2005) for
+/// a moment, and one try can wait 30 s itself (`caught_up`).
+async fn remove_once_it_can(seconds: u64, theca_do: &dyn Fn(&[&str]) -> Output, library: &str) {
+    eventually_within(seconds, &format!("{library} removed"), || async {
+        let out = theca_do(&["remove", library]);
+        if !out.status.success() {
+            say(
+                &format!("removing {library}"),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+        }
+        out.status.success()
+    })
+    .await;
 }
 
 /// The domain switched on as the user would in System Settings, by script:
@@ -122,6 +181,99 @@ impl Drop for Removed {
     }
 }
 
+/// A scenario's `theca`s' logs at debug level, in a folder, the last lines of
+/// which are printed if the scenario fails: a failure on a runner says what
+/// the app and its daemon did (theca/computer#129).
+struct DebugLogs {
+    dir: PathBuf,
+    _own: Option<tempfile::TempDir>,
+}
+
+impl DebugLogs {
+    /// Where ci/mac/ci.sh collects them (`THECA_TEST_LOGS`) if it says where,
+    /// else in a folder of the scenario's own.
+    fn new(theca: &Path, state: &Path) -> DebugLogs {
+        match std::env::var_os("THECA_TEST_LOGS") {
+            Some(dir) => DebugLogs::at(theca, state, PathBuf::from(dir), None),
+            None => DebugLogs::own(theca, state),
+        }
+    }
+
+    /// In a folder of the scenario's own: what a scenario counts lines of.
+    fn own(theca: &Path, state: &Path) -> DebugLogs {
+        let own = tempfile::tempdir().unwrap();
+        DebugLogs::at(theca, state, own.path().to_owned(), Some(own))
+    }
+
+    fn at(theca: &Path, state: &Path, dir: PathBuf, own: Option<tempfile::TempDir>) -> DebugLogs {
+        let set = Command::new(theca)
+            .arg("--state")
+            .arg(state)
+            .args(["logs", "--level", "debug", "--path"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            set.status.success(),
+            "{}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+        DebugLogs { dir, _own: own }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for DebugLogs {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        let text: String = files
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(f).ok())
+            .collect();
+        let lines: Vec<&str> = text.lines().collect();
+        let from = lines.len().saturating_sub(400);
+        println!(
+            "--- the last {} lines of the debug logs ({}) ---\n{}",
+            lines.len() - from,
+            self.dir.display(),
+            lines[from..].join("\n")
+        );
+        // The extension's side, which the app's log can't show: a failure
+        // where nothing reaches the app (the drive's files gone after a
+        // restart, no `List` asked) is in what the extension did.
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let group = home
+            .join("Library/Group Containers")
+            .join(theca_fileprovider::protocol::group());
+        let extension = std::fs::read_to_string(group.join("drive.log")).unwrap_or_default();
+        let lines: Vec<&str> = extension.lines().collect();
+        let from = lines.len().saturating_sub(200);
+        println!(
+            "--- the last {} lines of the extension's drive.log ---\n{}",
+            lines.len() - from,
+            lines[from..].join("\n")
+        );
+        let mut storage: Vec<String> = std::fs::read_dir(home.join("Library/CloudStorage"))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        storage.sort();
+        println!("--- Library/CloudStorage: {storage:?} ---");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mac_drive_is_the_library() {
     // This runner is a service, whose downloads are off: it reads the domain.
@@ -140,21 +292,9 @@ async fn a_mac_drive_is_the_library() {
 
     let (_dir, state_path, _account) = w.logged_in("mac").await;
     let _removed = Removed(theca.clone(), state_path.clone());
-    // Its `theca`s' logs where ci/mac/ci.sh collects them, if it says where.
-    if let Some(logs) = std::env::var_os("THECA_TEST_LOGS") {
-        let set = Command::new(&theca)
-            .arg("--state")
-            .arg(&state_path)
-            .args(["logs", "--level", "debug", "--path"])
-            .arg(logs)
-            .output()
-            .unwrap();
-        assert!(
-            set.status.success(),
-            "{}",
-            String::from_utf8_lossy(&set.stderr)
-        );
-    }
+    // Its `theca`s' logs, collected by ci/mac/ci.sh if it says where, and
+    // printed if the scenario fails.
+    let _debug_logs = DebugLogs::new(&theca, &state_path);
     let added = Command::new(&theca)
         .arg("--state")
         .arg(&state_path)
@@ -343,25 +483,18 @@ async fn a_mac_drive_is_the_library() {
     assert!(folder.exists() && !drives_folder.join("renamed").exists());
 
     // One drive removed: its folder goes, the other stays readable.
-    let removed = theca_do(&["remove", "Docs"]);
-    assert!(
-        removed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&removed.stderr)
-    );
+    remove_once_it_can(60, &theca_do, "Docs").await;
     eventually("the first drive's folder gone", || async {
         !folder.exists()
     })
     .await;
-    assert_eq!(read(&photos_folder().join("p.txt")), "photo");
+    eventually("the other drive stays readable", || async {
+        read(&photos_folder().join("p.txt")) == "photo"
+    })
+    .await;
     // The last one takes the domain with it (macOS names a folder for what it
     // kept even when nothing was left: the removal still succeeds).
-    let removed = theca_do(&["remove", "Photos"]);
-    assert!(
-        removed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&removed.stderr)
-    );
+    remove_once_it_can(60, &theca_do, "Photos").await;
 }
 
 /// An edit the system holds and can't upload (the server unreachable) keeps
@@ -454,11 +587,8 @@ async fn a_mac_drive_with_an_edit_waiting_is_not_removed() {
     })
     .await;
     // The system takes a moment to know the edit is up (until then `remove`
-    // says "try again once online", -2005).
-    eventually("the drive removed once the edit is known up", || async {
-        theca_do(&["remove", "Docs"]).status.success()
-    })
-    .await;
+    // says "try again once online", -2005), and one `remove` can wait 30 s.
+    remove_once_it_can(120, &theca_do, "Docs").await;
 }
 
 /// A Mac drive reads ahead the folders below what is listed (theca/computer
@@ -483,19 +613,9 @@ async fn a_mac_drive_reads_ahead_three_levels_below_what_is_listed() {
     w.converge(&[&s]).await;
     let (_dir, state_path, _account) = w.logged_in("mac").await;
     let _removed = Removed(theca.clone(), state_path.clone());
-    let logs = tempfile::tempdir().unwrap();
-    let set = Command::new(&theca)
-        .arg("--state")
-        .arg(&state_path)
-        .args(["logs", "--level", "debug", "--path"])
-        .arg(logs.path())
-        .output()
-        .unwrap();
-    assert!(
-        set.status.success(),
-        "{}",
-        String::from_utf8_lossy(&set.stderr)
-    );
+    // The folder this scenario counts the app's `List` answers in (not the
+    // shared one: other scenarios' lines would be in it), printed if it fails.
+    let logs = DebugLogs::own(&theca, &state_path);
     let added = Command::new(&theca)
         .arg("--state")
         .arg(&state_path)
@@ -631,6 +751,9 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
     w.converge(&[&s]).await;
     let (_dir, state_path, _account) = w.logged_in("mac").await;
     let _removed = Removed(theca.clone(), state_path.clone());
+    // Printed if the scenario fails: what the app and its daemon did, before
+    // the stop and after the restart.
+    let _debug_logs = DebugLogs::new(&theca, &state_path);
     let added = Command::new(&theca)
         .arg("--state")
         .arg(&state_path)
@@ -680,17 +803,14 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         dataless(&b) == Some(true)
     })
     .await;
-
-    // The extension's log, its lines saying the app didn't answer.
-    let group = PathBuf::from(std::env::var("HOME").unwrap())
-        .join("Library/Group Containers")
-        .join(theca_fileprovider::protocol::group());
-    let unanswered = || {
-        std::fs::read_to_string(group.join("drive.log"))
-            .unwrap_or_default()
-            .matches("the app didn't answer")
-            .count()
-    };
+    // The one nobody touches: listed, and not downloaded, before the stop, so
+    // that a `c.txt` missing from the folder after the restart is a drive that
+    // lost it, not one that never had it (theca/computer#129).
+    let c = folder.join("c.txt");
+    eventually("c.txt listed, not downloaded", || async {
+        dataless(&c) == Some(true)
+    })
+    .await;
 
     // What CloudStorage lists: a disconnect made with the wrong display name
     // renamed the domain's folder `Theca-<id>` for good.
@@ -717,7 +837,20 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
     );
 
     stop(run);
-    let before = unanswered();
+    // Not opened before macOS says the drive is cut off (as the app, with its
+    // extension, sees it: only it can ask): the "timed out" below is the
+    // disconnect's, not a slow one's, and the 25 s bound doesn't bet on the
+    // disconnect having held by then.
+    eventually("the drive cut off", || async {
+        let status = Command::new(&theca)
+            .arg("--state")
+            .arg(&state_path)
+            .arg("status")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&status.stdout).contains("cut off")
+    })
+    .await;
     let started = std::time::Instant::now();
     let failed = materializing(&["cat", &b.to_string_lossy()]);
     assert!(
@@ -736,7 +869,6 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         "the open failed after {:?}: the extension was asked, not cut off",
         started.elapsed()
     );
-    assert_eq!(unanswered(), before, "the extension asked an app not there");
     assert_eq!(read(&a), "hello", "a downloaded file reads");
     assert!(
         listed().is_dir() && path() == folder,
@@ -769,26 +901,22 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         said.contains("a drive, switched on") && !said.contains("cut off")
     })
     .await;
-    let c = folder.join("c.txt");
     // What a failed open said, once for each different answer: a run that fails here tells
     // why in its output (the system's log says nothing when the open never reaches it).
-    let said = std::cell::RefCell::new(String::new());
     let opens = |file: &Path, expected: &str| {
         let out = materializing(&["cat", &file.to_string_lossy()]);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         if stdout == expected {
             return true;
         }
-        let answer = format!(
-            "opening {}: {:?}, stdout {stdout:?}, stderr {:?}",
-            file.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
+        say(
+            &format!("opening {}", file.display()),
+            format!(
+                "{:?}, stdout {stdout:?}, stderr {:?}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
         );
-        if *said.borrow() != answer {
-            println!("{answer}");
-            *said.borrow_mut() = answer;
-        }
         false
     };
     eventually("a file not downloaded opens again", || async {

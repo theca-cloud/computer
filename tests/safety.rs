@@ -702,14 +702,20 @@ async fn two_engines_never_share_a_state() {
         c
     };
     let mut first = theca().spawn().unwrap();
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // Not a sleep: a slow start (a cold debug binary, a scanner) would let
+    // the second take the lock. The probe holds it for a moment itself.
+    eventually("the first engine holds the state", || async {
+        theca::lock(&a.state_path).is_err()
+    })
+    .await;
     let mut second = theca()
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // Refused at once; still running after a few seconds, it wasn't.
+    // Refused at once (a slow runner: within 20 s); still running then, it
+    // wasn't.
     let mut ended = None;
-    for _ in 0..50 {
+    for _ in 0..200 {
         ended = second.try_wait().unwrap();
         if ended.is_some() {
             break;
@@ -1000,17 +1006,39 @@ async fn a_remounted_disk_that_changed_stops() {
 #[cfg(target_os = "macos")]
 struct Mounted(std::path::PathBuf);
 
+/// `hdiutil`, tried again every half second for 30 s while it says the
+/// resource is busy (Spotlight and fseventsd open a volume just mounted or
+/// written to; a detach that failed that way once left the image attached,
+/// theca/computer#150). What it said if it fails.
+#[cfg(target_os = "macos")]
+fn try_hdiutil(args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let out = std::process::Command::new("hdiutil")
+            .args(args)
+            .output()
+            .unwrap();
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = format!(
+            "hdiutil {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let busy = said.contains("Resource busy") || said.contains("temporarily unavailable");
+        if !busy || std::time::Instant::now() > deadline {
+            return Err(said);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn hdiutil(args: &[&std::ffi::OsStr]) {
-    let out = std::process::Command::new("hdiutil")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if let Err(said) = try_hdiutil(args) {
+        panic!("{said}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1030,9 +1058,9 @@ impl Mounted {
 #[cfg(target_os = "macos")]
 impl Drop for Mounted {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach".as_ref(), "-force".as_ref(), self.0.as_os_str()])
-            .output();
+        // Retried while busy: the next attach at this folder must not meet
+        // an image still held.
+        let _ = try_hdiutil(&["detach".as_ref(), "-force".as_ref(), self.0.as_os_str()]);
     }
 }
 
@@ -1140,7 +1168,13 @@ async fn a_stop_mid_download_leaves_no_part() {
     eventually("downloading", || async { !parts(&a.folder).is_empty() }).await;
     let started = std::time::Instant::now();
     a.stop().await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // The engine's own deadline for a stop is 5 s (`engine::STOP`): a bound
+    // of that much too would fail whenever the stop takes its full time.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(parts(&a.folder), Vec::<String>::new());
     wire.budget
         .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);

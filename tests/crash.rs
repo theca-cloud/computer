@@ -58,8 +58,10 @@ async fn removal_killed_after_the_deletions() {
     .await;
     assert!(!a.path("x.txt").exists(), "deleted before the crash");
     a.restart();
-    // Past the quiet a deletion waits for, and a round.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Past what a deletion waits for: a first round holds it 2 s and the
+    // next tick trashes it (src/engine.rs, `Holds`), so a guard missing
+    // would show by the 10th second at the latest, a slow start included.
+    tokio::time::sleep(Duration::from_secs(10)).await;
     let remote = w.remote(&w.library).await;
     assert!(remote.contains_key("x.txt"), "trashed: {:?}", remote.keys());
 }

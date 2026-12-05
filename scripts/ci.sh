@@ -62,14 +62,17 @@ server() {
 tests() {
     # Each step checked: set -e is off in a function called left of `||`.
     cargo test --no-run "$@" || return
+    # --no-fail-fast: every test binary runs even when one failed, so a red
+    # run lists every failing test, not only the first binary's (on a macOS
+    # tag, a harness failure once hid mac_drive, safety and scenarios).
     if ! command -v timeout >/dev/null; then
-        cargo test "$@"
+        cargo test --no-fail-fast "$@"
         return
     fi
     # `timeout` puts the run in a group of its own, which a terminal's Ctrl-C
     # doesn't reach, and a command started with `&` ignores SIGINT: each
     # signal is passed on, and the wait taken up again after it.
-    timeout -k 30 "${THECA_TEST_TIMEOUT:-20m}" cargo test "$@" &
+    timeout -k 30 "${THECA_TEST_TIMEOUT:-20m}" cargo test --no-fail-fast "$@" &
     run=$!
     trap 'kill -INT "$run" 2>/dev/null' INT
     trap 'kill -TERM "$run" 2>/dev/null' TERM
@@ -159,19 +162,29 @@ if [ "$step" = all ] || [ "$step" = test ]; then
     server
     # The crash tests' named points (tests/crash.rs) built in: inert unless
     # THECA_CRASH_AT names one.
-    # `|| exit`: set -e doesn't stop at a function's failure on the left of
-    # `||`; `tests` returns its first failing step's status itself.
+    # Each call runs whatever the one before returned, so a red run shows
+    # every failure; the first failing status is the run's.
+    failed=0
+    keep() {
+        status=0
+        "$@" || status=$?
+        # Past 123, the run was stopped (timeout 124, Ctrl-C 130, KILL 137,
+        # TERM 143), not failed: the next group doesn't start.
+        [ "$status" -lt 124 ] || exit "$status"
+        [ "$failed" -ne 0 ] || failed=$status
+    }
     if [ -n "$filter" ]; then
-        tests --features crash-points -- "$filter" || exit
-        tests -p theca-fileprovider -- "$filter" || exit
+        keep tests --features crash-points -- "$filter"
+        keep tests -p theca-fileprovider -- "$filter"
     else
-        tests --features crash-points || exit
-        tests -p theca-fileprovider || exit
+        keep tests --features crash-points
+        keep tests -p theca-fileprovider
         # The updater's own tests in a self-updating build (the embedded key,
         # the commands).
-        tests --features self-update --lib update:: || exit
-        tests --features self-update --test update with_the_feature || exit
+        keep tests --features self-update --lib update::
+        keep tests --features self-update --test update with_the_feature
     fi
+    [ "$failed" -eq 0 ] || exit "$failed"
 fi
 if [ "$step" = service ]; then
     server

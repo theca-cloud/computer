@@ -28,6 +28,8 @@ esac
 # -E UTF8: Windows' runner locale is WIN1252, which the builtin locale refuses.
 "$bin/initdb" -D "$dir" -U theca -E UTF8 --auth=trust \
     --locale-provider=builtin --builtin-locale=C.UTF-8
-"$bin/pg_ctl" -D "$dir" -o "-p 5433" -l "$RUNNER_TEMP/postgres.log" -w start
+# max_connections: every scenario runs at once, each with a server and a database of its
+# own; the default 100 is the suite's limit (theca/computer#158).
+"$bin/pg_ctl" -D "$dir" -o "-p 5433 -c max_connections=300" -l "$RUNNER_TEMP/postgres.log" -w start
 "$bin/createdb" -h localhost -p 5433 -U theca theca
 echo "DATABASE_URL=postgres://theca@localhost:5433/theca" >>"$GITHUB_ENV"
