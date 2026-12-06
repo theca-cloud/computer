@@ -255,7 +255,7 @@ pub fn repin(state: &State, pair: &Pair) {
 #[cfg(target_os = "macos")]
 async fn relocate(state: &State, account: &Account) -> Result<usize, OpError> {
     use theca_fileprovider::host;
-    let one = crate::drive::provider::domain_of(state)?;
+    let one = crate::drive::provider::domain_of(state)?.id;
     let mut moved = Vec::new();
     for p in state
         .pairs()?
@@ -266,7 +266,7 @@ async fn relocate(state: &State, account: &Account) -> Result<usize, OpError> {
         if old == one {
             continue;
         }
-        let Some(name) = host::domains()
+        let Some(listed) = host::domains()
             .map_err(|e| OpError::Refused(format!("macOS didn't list the drives: {e}")))?
             .into_iter()
             .find(|d| d.id == old)
@@ -278,10 +278,15 @@ async fn relocate(state: &State, account: &Account) -> Result<usize, OpError> {
         // whatever fails before, the old domain is still there for the next
         // start to find (it is how an old drive is recognised).
         let root = crate::ops::ensure_mac_domain(state)?;
-        let name = unique(&name, &taken(state, &moved, p.id)?);
+        let name = unique(&listed, &taken(state, &moved, p.id)?);
         state.set_pair_path(p.id, &root.join(&name), None)?;
-        let kept = host::remove(&old)
-            .map_err(|e| OpError::Refused(format!("macOS didn't remove the old drive: {e}")))?;
+        // Another state's domain (the old layout's): the name macOS lists is
+        // the one it has.
+        let kept = host::remove(&theca_fileprovider::protocol::Named {
+            id: old.clone(),
+            name: listed,
+        })
+        .map_err(|e| OpError::Refused(format!("macOS didn't remove the old drive: {e}")))?;
         crate::ops::keep_aside(state, &p, kept)?;
         moved.push(name);
     }

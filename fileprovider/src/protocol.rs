@@ -35,6 +35,17 @@ pub const WORKING_SET: &str = "NSFileProviderWorkingSetContainerItemIdentifier";
 pub const KEEP: &str = "rs.theca.computer.drive.keep";
 pub const FREE: &str = "rs.theca.computer.drive.free";
 
+/// A domain by its identifier and its display name, which go together: macOS
+/// takes the name a manager is built with as the domain's, and renames its
+/// folder `Theca-<that name>` when it isn't the one the domain has
+/// (theca/computer#129). `domain_of` makes it from the state, which gave the
+/// name to `add`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum Request {

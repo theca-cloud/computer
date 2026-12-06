@@ -39,7 +39,7 @@ async fn the_app_answers_the_extension() {
     let provider = Provider::default();
     let uuid = state.pair_uuid(pair.id).unwrap().unwrap();
     provider.serve(&pair, uuid, client, state.clone(), Default::default(), true);
-    let domain = domain_of(&state).unwrap();
+    let domain = domain_of(&state).unwrap().id;
     let ask = |r: Request| provider.answer(r);
 
     // The domain's root lists the drives, each a folder named as its own.
@@ -310,7 +310,7 @@ async fn two_drives_are_folders_of_one_domain() {
         .second_account(&state, dir.path(), "two@test.theca", &notes)
         .await;
     let provider = Provider::default();
-    let domain = domain_of(&state).unwrap();
+    let domain = domain_of(&state).unwrap().id;
     let ask = |r: Request| provider.answer(r);
     let (one, one_id) = drive_of(
         &w,

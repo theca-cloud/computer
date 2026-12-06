@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.2] - 2026-12-06
+
+### Fixes
+
+- **drive**: A Mac drive's folder keeps its name, `Theca`, instead of becoming `Theca-<hex>` (theca/computer#129)
+
 ## [1.6.1] - 2026-12-05
 
 ### Fixes

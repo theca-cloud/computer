@@ -17,7 +17,7 @@ use objc2_file_provider::{
 };
 use objc2_foundation::{NSArray, NSError, NSFileManager, NSString, NSURL};
 
-use crate::protocol::{ROOT, group};
+use crate::protocol::{Named, ROOT, group};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -124,8 +124,8 @@ pub fn add(id: &str, name: &str) -> Result<(), String> {
 /// The drive removed: macOS deletes its folder, but for what wasn't
 /// uploaded yet, which it moves to the folder returned (none: nothing was
 /// left).
-pub fn remove(id: &str) -> Result<Option<PathBuf>, String> {
-    let domain = domain(id, id);
+pub fn remove(of: &Named) -> Result<Option<PathBuf>, String> {
+    let domain = domain(&of.id, &of.name);
     let (tx, rx) = mpsc::channel();
     let block = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
         let result = match describe(error) {
@@ -213,27 +213,23 @@ pub fn disconnected(id: &str) -> Result<Option<bool>, String> {
 /// doesn't wait for a minute.
 const CONNECTING: Duration = Duration::from_secs(10);
 
-/// The domain's manager, built with the display name macOS lists it with: one
-/// made as `manager` does (the id as the name) renamed the drive's folder
-/// `Theca-<id>` for good when it disconnected it, and the name stayed after
-/// the reconnect (found on a runner, theca/computer#120).
-fn listed_manager(id: &str) -> Result<Retained<NSFileProviderManager>, String> {
-    let name = domains()?
-        .into_iter()
-        .find(|d| d.id == id)
-        .ok_or_else(|| format!("no drive {id} on this Mac"))?
-        .name;
+/// The domain's manager, built with the name it has (`Named`): one built with
+/// another renames the drive's folder `Theca-<that name>` and the domain keeps
+/// it, which broke the cut-off scenario one run in two (theca/computer#129,
+/// found on a runner; before it, #120 found it for a disconnect). Every call
+/// that needs a manager comes through here.
+fn manager(of: &Named) -> Result<Retained<NSFileProviderManager>, String> {
     // SAFETY: a valid domain.
-    unsafe { NSFileProviderManager::managerForDomain(&domain(id, &name)) }
-        .ok_or_else(|| format!("no drive {id} on this Mac"))
+    unsafe { NSFileProviderManager::managerForDomain(&domain(&of.id, &of.name)) }
+        .ok_or_else(|| format!("no drive {} on this Mac", of.id))
 }
 
 /// The drive cut from its extension, saying why in Finder: it stays listed
 /// and browsable, a file not downloaded fails to open at once, and the
 /// extension isn't asked (nor retried for as long as the app is away). Holds
 /// after this process ends, until `reconnect`.
-pub fn disconnect(id: &str, reason: &str) -> Result<(), String> {
-    let manager = listed_manager(id)?;
+pub fn disconnect(of: &Named, reason: &str) -> Result<(), String> {
+    let manager = manager(of)?;
     let reason = NSString::from_str(reason);
     // SAFETY: a valid reason, options and block.
     wait_within(CONNECTING, |block| unsafe {
@@ -247,8 +243,8 @@ pub fn disconnect(id: &str, reason: &str) -> Result<(), String> {
 }
 
 /// The drive served by its extension again.
-pub fn reconnect(id: &str) -> Result<(), String> {
-    let manager = listed_manager(id)?;
+pub fn reconnect(of: &Named) -> Result<(), String> {
+    let manager = manager(of)?;
     // SAFETY: a valid block.
     wait_within(CONNECTING, |block| unsafe {
         manager.reconnectWithCompletionHandler(block)
@@ -262,8 +258,8 @@ pub fn reconnect(id: &str) -> Result<(), String> {
 /// (theca/computer#129, found on a runner where retries are off: a file opened in the first
 /// seconds after a start never opened again, and the reader blocked on it for as long as it
 /// waited). Called once the reconnect holds.
-pub fn errors_resolved(id: &str) -> Result<(), String> {
-    let manager = listed_manager(id)?;
+pub fn errors_resolved(of: &Named) -> Result<(), String> {
+    let manager = manager(of)?;
     // SAFETY: an extern static of the framework, a code of its domain, no user info.
     let error = unsafe {
         NSError::errorWithDomain_code_userInfo(
@@ -279,18 +275,12 @@ pub fn errors_resolved(id: &str) -> Result<(), String> {
     .map_err(|(why, _)| why)
 }
 
-fn manager(id: &str) -> Result<Retained<NSFileProviderManager>, String> {
-    // SAFETY: a valid domain.
-    unsafe { NSFileProviderManager::managerForDomain(&domain(id, id)) }
-        .ok_or_else(|| format!("no drive {id} on this Mac"))
-}
-
 /// What the system holds below `item` (a drive's folder) caught up with: its
 /// local changes handed to the extension and answered. Waited for `within`
 /// at most; why not, otherwise (offline, an upload refused). That it waits
 /// for the uploads still queued is assumed from Apple's documentation.
-pub fn caught_up(id: &str, item: &str, within: Duration) -> Result<(), String> {
-    let manager = manager(id)?;
+pub fn caught_up(of: &Named, item: &str, within: Duration) -> Result<(), String> {
+    let manager = manager(of)?;
     let item = NSString::from_str(item);
     // SAFETY: a valid identifier and block.
     wait_within(within, |block| unsafe {
@@ -300,8 +290,8 @@ pub fn caught_up(id: &str, item: &str, within: Duration) -> Result<(), String> {
 }
 
 /// Changes to show: the system asks the extension for them.
-pub fn signal(id: &str) -> Result<(), String> {
-    let manager = manager(id)?;
+pub fn signal(of: &Named) -> Result<(), String> {
+    let manager = manager(of)?;
     // SAFETY: an extern static and a valid block.
     wait(|block| unsafe {
         manager.signalEnumeratorForContainerItemIdentifier_completionHandler(
@@ -373,8 +363,8 @@ pub fn list_dir(path: &std::path::Path) -> std::io::Result<usize> {
 
 /// An item's content dropped (it stays listed); refused while it is open,
 /// edited, or kept downloaded.
-pub fn evict(id: &str, item: &str) -> Result<(), Refused> {
-    let manager = manager(id).map_err(|why| Refused { why, kept: false })?;
+pub fn evict(of: &Named, item: &str) -> Result<(), Refused> {
+    let manager = manager(of).map_err(|why| Refused { why, kept: false })?;
     let item = NSString::from_str(item);
     // SAFETY: a valid identifier and block.
     wait_coded(|block| unsafe { manager.evictItemWithIdentifier_completionHandler(&item, block) })
@@ -386,8 +376,8 @@ pub fn evict(id: &str, item: &str) -> Result<(), Refused> {
 
 /// The drive's folder, where the system put it
 /// (`~/Library/CloudStorage/Theca-<name>`).
-pub fn folder(id: &str) -> Result<PathBuf, String> {
-    let manager = manager(id)?;
+pub fn folder(of: &Named) -> Result<PathBuf, String> {
+    let manager = manager(of)?;
     let (tx, rx) = mpsc::channel();
     let block = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
         // SAFETY: nil or a valid URL.

@@ -1145,7 +1145,7 @@ fn drive_view(state: &State, p: &crate::state::Pair) -> Option<DriveView> {
         waiting: None,
         switch_on: crate::drive::provider::domain_of(state)
             .ok()
-            .is_some_and(|d| theca_fileprovider::host::enabled(&d) == Ok(Some(false))),
+            .is_some_and(|d| theca_fileprovider::host::enabled(&d.id) == Ok(Some(false))),
     });
     view.or(Some(DriveView {
         downloaded: None,
