@@ -26,9 +26,14 @@ use uuid::Uuid;
 use super::lock;
 use crate::state::{Entry, Pair, State};
 
-/// The one domain every drive is listed in (the state's `drives_id`).
-pub fn domain_of(state: &State) -> crate::state::Result<String> {
-    Ok(state.drives_id()?.simple().to_string())
+/// The one domain every drive is listed in: the state's `drives_id` and the
+/// `drives_name` `add` gave it, which go together to every call that builds a
+/// manager (theca/computer#129).
+pub fn domain_of(state: &State) -> crate::state::Result<theca_fileprovider::protocol::Named> {
+    Ok(theca_fileprovider::protocol::Named {
+        id: state.drives_id()?.simple().to_string(),
+        name: state.drives_name()?,
+    })
 }
 
 /// An item's identifier in the one domain: `<pair uuid>/<node>`; a drive's
@@ -1216,7 +1221,7 @@ pub fn set_connected(state: &State, connected: bool) -> bool {
     let Ok(domain) = domain_of(state) else {
         return true;
     };
-    if host::enabled(&domain) != Ok(Some(true)) {
+    if host::enabled(&domain.id) != Ok(Some(true)) {
         return false;
     }
     let (done, what) = if connected {

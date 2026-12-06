@@ -309,7 +309,7 @@ async fn a_mac_drive_is_the_library() {
     );
     assert!(said.contains("Switch it on"), "{said}");
     let pair = State::open(&state_path).unwrap().pairs().unwrap().remove(0);
-    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap();
+    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap().id;
     switch_on(&domain, &theca, &state_path);
     let _run = Running(
         Command::new(&theca)
@@ -529,7 +529,7 @@ async fn a_mac_drive_with_an_edit_waiting_is_not_removed() {
         String::from_utf8_lossy(&added.stderr)
     );
     let pair = State::open(&state_path).unwrap().pairs().unwrap().remove(0);
-    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap();
+    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap().id;
     switch_on(&domain, &theca, &state_path);
     let _run = Running(
         Command::new(&theca)
@@ -628,7 +628,7 @@ async fn a_mac_drive_reads_ahead_three_levels_below_what_is_listed() {
         String::from_utf8_lossy(&added.stderr)
     );
     let pair = State::open(&state_path).unwrap().pairs().unwrap().remove(0);
-    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap();
+    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap().id;
     switch_on(&domain, &theca, &state_path);
     let _run = Running(
         Command::new(&theca)
@@ -766,7 +766,7 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         String::from_utf8_lossy(&added.stderr)
     );
     let pair = State::open(&state_path).unwrap().pairs().unwrap().remove(0);
-    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap();
+    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap().id;
     switch_on(&domain, &theca, &state_path);
     let start = || {
         Running(
@@ -812,8 +812,11 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
     })
     .await;
 
-    // What CloudStorage lists: a disconnect made with the wrong display name
-    // renamed the domain's folder `Theca-<id>` for good.
+    // What CloudStorage lists: a manager built with another display name than
+    // the domain's renames its folder `Theca-<that name>` for good (a
+    // disconnect's in #120, the engine's rounds' in #129: the app's own calls
+    // renamed it `Theca-<id>` in the first seconds of a run, one run in two).
+    // The recorded path follows the rename, so only the listing tells.
     let storage = || {
         let dir = PathBuf::from(std::env::var("HOME").unwrap()).join("Library/CloudStorage");
         let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -827,13 +830,25 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         names
     };
     let entries = storage();
+    // The name `add` gave the domain (the state's `drives_name`; the tests'
+    // is their own, macOS refuses two domains of one name).
+    let named = State::open(&state_path).unwrap().drives_name().unwrap();
+    let expected = vec![if named.is_empty() {
+        "Theca".to_owned()
+    } else {
+        format!("Theca-{named}")
+    }];
+    assert_eq!(
+        entries, expected,
+        "the domain's folder keeps the name it was made with (not `Theca-<id>`)"
+    );
     assert!(
-        entries.iter().any(|n| folder.starts_with(
+        folder.starts_with(
             PathBuf::from(std::env::var("HOME").unwrap())
                 .join("Library/CloudStorage")
-                .join(n)
-        )),
-        "the drive's folder is in a CloudStorage entry: {entries:?}"
+                .join(&expected[0])
+        ),
+        "the drive's folder is in the domain's: {folder:?}"
     );
 
     stop(run);

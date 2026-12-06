@@ -729,7 +729,7 @@ impl Follower {
     #[cfg(target_os = "macos")]
     async fn provider_round(&mut self, p: &Pair) -> Result<(), EngineError> {
         let domain = drive::provider::domain_of(&self.state)?;
-        let enabled = theca_fileprovider::host::enabled(&domain);
+        let enabled = theca_fileprovider::host::enabled(&domain.id);
         match &enabled {
             Err(e) if self.unchecked.get(&p.id) != Some(e) => {
                 tracing::warn!(pair = p.id, "the drive not checked: {e}");

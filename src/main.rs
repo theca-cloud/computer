@@ -679,7 +679,10 @@ async fn command(cli: Cli) -> Result<()> {
                 let domains = theca_fileprovider::host::domains().map_err(ops::OpError::Refused)?;
                 let mut refused = Vec::new();
                 for d in domains {
-                    match theca_fileprovider::host::remove(&d.id) {
+                    match theca_fileprovider::host::remove(&theca_fileprovider::protocol::Named {
+                        id: d.id.clone(),
+                        name: d.name.clone(),
+                    }) {
                         Ok(left) => {
                             println!("The drive {} is removed from this Mac.", d.name);
                             if let Some(left) = left {
@@ -1213,7 +1216,9 @@ fn status(state: &State) -> Result<()> {
             println!("  {}  {}  {what}{when}", p.library_name, p.path.display());
             #[cfg(target_os = "macos")]
             if p.mode == state::Mode::Drive {
-                let domain = theca::drive::provider::domain_of(state).unwrap_or_default();
+                let domain = theca::drive::provider::domain_of(state)
+                    .map(|d| d.id)
+                    .unwrap_or_default();
                 match theca_fileprovider::host::enabled(&domain) {
                     Ok(Some(true)) => {
                         // Cut off while Theca isn't running (and served again once it is)

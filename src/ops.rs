@@ -492,12 +492,11 @@ fn add_local(
 #[cfg(target_os = "macos")]
 pub(crate) fn ensure_mac_domain(state: &State) -> Result<PathBuf> {
     let domain = crate::drive::provider::domain_of(state)?;
-    let exists = theca_fileprovider::host::enabled(&domain)
+    let exists = theca_fileprovider::host::enabled(&domain.id)
         .map_err(|e| OpError::Refused(format!("macOS didn't list the drives: {e}")))?
         .is_some();
     if !exists {
-        let display = state.drives_name()?;
-        theca_fileprovider::host::add(&domain, &display).map_err(|e| {
+        theca_fileprovider::host::add(&domain.id, &domain.name).map_err(|e| {
             OpError::Refused(if e.contains("NSCocoaErrorDomain 516") {
                 "macOS refused the drives: ~/Library/CloudStorage/Theca is in the way (a \
                  leftover Theca domain or folder: remove it in Finder's sidebar, or delete the \
@@ -513,11 +512,10 @@ pub(crate) fn ensure_mac_domain(state: &State) -> Result<PathBuf> {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_default();
-            let display = state.drives_name().unwrap_or_default();
-            let folder = if display.is_empty() {
+            let folder = if domain.name.is_empty() {
                 "Theca".to_owned()
             } else {
-                format!("Theca-{display}")
+                format!("Theca-{}", domain.name)
             };
             home.join("Library/CloudStorage").join(folder)
         }),
