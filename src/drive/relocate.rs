@@ -144,7 +144,9 @@ async fn relocate(state: &State, account: &Account) -> Result<usize, OpError> {
             });
             save(&todo)?;
         }
-        if let Err(e) = crate::ops::remove(state, &p, false) {
+        // Finished here, never handed over: this process is the engine, and
+        // the drive is added again right after.
+        if let Err(e) = crate::ops::remove_drive_here(state, &p) {
             tracing::warn!(library = %p.library_name, "an earlier drive not moved: {e}");
             todo.retain(|r| r.library != p.library);
             save(&todo)?;

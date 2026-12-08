@@ -584,10 +584,14 @@ async fn command(cli: Cli) -> Result<()> {
         }
         Command::Remove { pair, delete_files } => {
             let pair = ops::find_pair(&state, &pair)?;
-            let kept = ops::remove(&state, &pair, delete_files)?;
-            println!("{} isn't synced anymore.", pair.path.display());
-            if kept > 0 {
-                println!("Kept {} that weren't synced.", plural(kept, "file"));
+            match ops::remove(&state, &pair, delete_files)? {
+                ops::Removed::Done(kept) => {
+                    println!("{} isn't synced anymore.", pair.path.display());
+                    if kept > 0 {
+                        println!("Kept {} that weren't synced.", plural(kept, "file"));
+                    }
+                }
+                ops::Removed::Handed { aside } => say_handed_over(&state, &pair, &aside),
             }
         }
         Command::Pause { pair } => pause(&state, pair, true)?,
@@ -667,10 +671,14 @@ async fn command(cli: Cli) -> Result<()> {
         Command::RemoveDrives { all } => {
             for pair in state.pairs()? {
                 if pair.mode == state::Mode::Drive {
-                    let kept = ops::remove(&state, &pair, false)?;
-                    println!("{} isn't a drive anymore.", pair.path.display());
-                    if kept > 0 {
-                        println!("Kept {} that weren't uploaded.", plural(kept, "file"));
+                    match ops::remove(&state, &pair, false)? {
+                        ops::Removed::Done(kept) => {
+                            println!("{} isn't a drive anymore.", pair.path.display());
+                            if kept > 0 {
+                                println!("Kept {} that weren't uploaded.", plural(kept, "file"));
+                            }
+                        }
+                        ops::Removed::Handed { aside } => say_handed_over(&state, &pair, &aside),
                     }
                 }
             }
@@ -1162,6 +1170,41 @@ fn app(state: Option<PathBuf>, background: bool, manifest_url: Option<String>) -
 #[cfg(not(feature = "gui"))]
 fn app(_: Option<PathBuf>, _: bool, _: Option<String>) -> Result<()> {
     refused("this build has no app (the `gui` feature): give a command, see --help")
+}
+
+/// A drive removed while Theca runs: the running Theca finishes it, within
+/// seconds. Waited for here, up to 30 s (a command blocks no window), so a
+/// script, or the Windows uninstaller that removes every drive first, goes on
+/// once the drive is gone.
+fn say_handed_over(state: &State, pair: &state::Pair, aside: &std::path::Path) {
+    let gone = wait_for_removal(state, pair);
+    println!(
+        "{} isn't synced anymore. {} what wasn't uploaded goes to {}.",
+        pair.path.display(),
+        if gone {
+            "Removed;"
+        } else {
+            "The running Theca finishes removing it:"
+        },
+        aside.display()
+    );
+}
+
+/// The journal of a drive's removal gone: the running Theca finished it.
+fn wait_for_removal(state: &State, pair: &state::Pair) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(journal) = theca::drive::journal(state, pair.id) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while journal.exists() {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        return true;
+    }
+    let _ = (state, pair);
+    false
 }
 
 fn pause(state: &State, pair: Option<String>, paused: bool) -> Result<()> {

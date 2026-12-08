@@ -1161,8 +1161,9 @@ impl State {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE pair SET seq = seq + 1 WHERE id = ?1", [pair])?;
         tx.execute(
+            // Nothing for a pair removed meanwhile (theca/computer#113).
             "INSERT INTO entry (pair, node, parent, name, is_file, version, size, mtime, file_id, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT seq FROM pair WHERE id = ?1))
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, seq FROM pair WHERE id = ?1
              ON CONFLICT (pair, node) DO UPDATE SET
                  parent = excluded.parent, name = excluded.name, is_file = excluded.is_file,
                  version = excluded.version, size = excluded.size, mtime = excluded.mtime,
@@ -1432,11 +1433,16 @@ impl State {
     ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let followed: bool = tx.query_row(
-            "SELECT position IS NOT NULL FROM pair WHERE id = ?1",
-            [pair],
-            |r| r.get(0),
-        )?;
+        // A pair removed meanwhile is no more followed than a forgotten
+        // base (theca/computer#113).
+        let followed: bool = tx
+            .query_row(
+                "SELECT position IS NOT NULL FROM pair WHERE id = ?1",
+                [pair],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         if !followed {
             return Ok(());
         }
@@ -1678,9 +1684,11 @@ fn put_remote(
     node: Uuid,
     state: Option<&RemoteState>,
 ) -> rusqlite::Result<()> {
+    // Nothing for a pair removed meanwhile (theca/computer#113): its rows
+    // would fail the foreign key.
     tx.execute(
         "INSERT OR REPLACE INTO remote (pair, node, gone, parent, name, is_file, version, size, modified)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM pair WHERE id = ?1)",
         params![
             pair,
             node.to_string(),
@@ -1711,6 +1719,76 @@ mod tests {
             .notify(Some(p.account), Some(id), "error", None, "stopped", None)
             .unwrap();
         assert!(state.notices().unwrap().is_empty());
+    }
+
+    /// An engine that read its pairs just before a removal writes about the
+    /// removed pair: every writer takes it for nothing to do, so the engine
+    /// goes on (theca/computer#113; it stopped for 30 s on "FOREIGN KEY
+    /// constraint failed" or on the pair's missing row).
+    #[test]
+    fn every_writer_takes_a_removed_pair_for_nothing_to_do() {
+        let state = State::memory().unwrap();
+        let id = pair(&state);
+        let p = state.pair(id).unwrap().unwrap();
+        state.remove_pair(&p).unwrap();
+        assert!(state.pair(id).unwrap().is_none(), "the pair was there");
+        let node = Uuid::from_u128(4);
+        let one = [(node, Some(state_of("x")))];
+        state.set_paused(id, true).unwrap();
+        state.set_stopped(id, Some(&Stop::LibraryDeleted)).unwrap();
+        state.set_pair_path(id, Path::new("/x"), None).unwrap();
+        state.set_activity(id, "syncing", true).unwrap();
+        state.set_error(id, "boom").unwrap();
+        state.set_library(id, "L", true).unwrap();
+        state.forget_base(id).unwrap();
+        state.reset_position(id).unwrap();
+        state.set_kept(id, node, true).unwrap();
+        state.set_free(id, node).unwrap();
+        state.clear_free(id, node).unwrap();
+        state.set_used(id, node, 1).unwrap();
+        state.stamp(id, &entry()).unwrap();
+        state.stamp_gone(id, node).unwrap();
+        state.synced(id, &entry(), None, &[]).unwrap();
+        state.delete_entry(id, node).unwrap();
+        state.clear_remote(id, &[node]).unwrap();
+        let at = Some(theca_common::api::Position::Seq(1));
+        state.record_remote(id, &one, at).unwrap();
+        state.record_feed(id, &one, at).unwrap();
+        // Nothing of it was written.
+        assert!(state.entries(id).unwrap().is_empty());
+        assert!(state.remote(id).unwrap().is_empty());
+    }
+
+    /// A write transaction that reads before it writes waits for another
+    /// connection's commit instead of failing at once with "database is
+    /// locked" (a deferred one is refused when the other committed after its
+    /// read; theca/computer#113, two accounts of one state).
+    #[test]
+    fn a_write_waits_for_another_connections_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let state = State::open(&path).unwrap();
+        let id = pair(&state);
+        state
+            .record_remote(id, &[], Some(theca_common::api::Position::Seq(1)))
+            .unwrap();
+        // Another connection (another account's engine) holds the write
+        // lock, and commits a change 300 ms later.
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other
+                .execute_batch("UPDATE pair SET activity = 'other'; COMMIT")
+                .unwrap();
+        });
+        // `record_feed` reads the pair first, then writes.
+        let x = Uuid::from_u128(8);
+        state
+            .record_feed(id, &[(x, Some(state_of("x")))], None)
+            .unwrap();
+        holder.join().unwrap();
+        assert_eq!(state.remote(id).unwrap().len(), 1);
     }
 
     /// A pair syncs nothing when stopped, or when its account's engine

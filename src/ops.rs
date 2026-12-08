@@ -450,12 +450,26 @@ fn add_local(
         mode,
     };
     // A removal a crash left half done: finished first (its pair's ID may be
-    // the one this drive gets).
+    // the one this drive gets), unless an engine runs on the state: it is its
+    // own, and finishes it.
     #[cfg(any(target_os = "linux", windows))]
     if mode == Mode::Drive {
-        crate::drive::finish_removals(state);
+        let alone = no_engine(state);
+        if alone.is_some() {
+            crate::drive::finish_removals(state, None, std::time::Duration::ZERO);
+        }
     }
     pair.id = state.add_pair(&pair)?;
+    // The ID of a drive removed a moment ago (the highest is given again)
+    // whose removal the running engine hasn't finished: its backing folder
+    // is this drive's, and the engine would move the new drive's files out.
+    #[cfg(any(target_os = "linux", windows))]
+    if mode == Mode::Drive && crate::drive::journal(state, pair.id).is_some_and(|j| j.exists()) {
+        state.remove_pair(&pair)?;
+        return refused(
+            "the removal of an earlier drive isn't finished yet: add this one again in a few seconds",
+        );
+    }
     let root = match mode {
         Mode::Sync => &pair.path,
         #[cfg(target_os = "linux")]
@@ -939,22 +953,41 @@ pub fn delete_synced_files(pair: &Pair, entries: &[crate::state::Entry]) -> usiz
     }
 }
 
+/// What a removal came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removed {
+    /// Done: how many files were kept (not synced, not uploaded).
+    Done(usize),
+    /// A drive's removal handed over to the running Theca (Linux, Windows),
+    /// which finishes it within seconds: what the server doesn't have goes to
+    /// `aside`, and a notice says how many.
+    Handed { aside: PathBuf },
+}
+
+impl Removed {
+    /// How many files were kept, when it is known.
+    pub fn kept(&self) -> usize {
+        match self {
+            Removed::Done(kept) => *kept,
+            Removed::Handed { .. } => 0,
+        }
+    }
+}
+
 /// Stops syncing: the pair's state goes; its files stay, or only those
-/// identical to what was synced are deleted. How many were kept.
-pub fn remove(state: &State, pair: &Pair, delete_files: bool) -> Result<usize> {
-    #[cfg(any(target_os = "linux", windows))]
-    crate::drive::finish_removals(state);
-    // The pair out of the state first: an engine running meanwhile, or the
-    // next start after a crash, would take the deletions for the user's.
-    let entries = state.entries(pair.id)?;
+/// identical to what was synced are deleted.
+pub fn remove(state: &State, pair: &Pair, delete_files: bool) -> Result<Removed> {
     #[cfg(any(target_os = "linux", windows))]
     if pair.mode == Mode::Drive {
         return remove_drive(state, pair);
     }
     #[cfg(target_os = "macos")]
     if pair.mode == Mode::Drive {
-        return remove_mac_drive(state, pair);
+        return remove_mac_drive(state, pair).map(Removed::Done);
     }
+    // The pair out of the state first: an engine running meanwhile, or the
+    // next start after a crash, would take the deletions for the user's.
+    let entries = state.entries(pair.id)?;
     state.remove_pair(pair)?;
     let kept = if delete_files {
         delete_synced_files(pair, &entries)
@@ -962,7 +995,24 @@ pub fn remove(state: &State, pair: &Pair, delete_files: bool) -> Result<usize> {
         0
     };
     crate::crash_point("removal-deleted");
-    Ok(kept)
+    Ok(Removed::Done(kept))
+}
+
+/// The lock every running engine holds on the state (`lib::lock`), taken:
+/// `Some` when none runs on it, with the lock in it (none for a state with no
+/// file, or a disk that can't lock: an engine couldn't run there either),
+/// which the caller keeps for as long as nothing may start; `None` when one
+/// does, in this process or another, whatever its mount namespace.
+#[cfg(any(target_os = "linux", windows))]
+fn no_engine(state: &State) -> Option<Option<std::fs::File>> {
+    let Some(path) = state.path() else {
+        return Some(None);
+    };
+    match crate::lock(path) {
+        Ok(lock) => Some(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(_) => Some(None),
+    }
 }
 
 /// A drive removed (Linux, Windows): what the server doesn't have as it is
@@ -970,16 +1020,61 @@ pub fn remove(state: &State, pair: &Pair, delete_files: bool) -> Result<usize> {
 /// `<default folder>/<library> (not uploaded)`, never deleted; everything
 /// else goes (the server has it), its mount and its backing folder. Journaled
 /// first (`drive::Removal`): a crash midway is finished by the next start.
+///
+/// With no engine running on the state, finished here, the state's lock held
+/// until it is. With one, which serves the drive, handed over at once: the
+/// engine's process withdraws the drive and finishes the journal
+/// (`engine::run`), the one place that knows nothing is saved into it any
+/// more. Never waited for: the app's command runs on its main thread.
 #[cfg(any(target_os = "linux", windows))]
-fn remove_drive(state: &State, pair: &Pair) -> Result<usize> {
+fn remove_drive(state: &State, pair: &Pair) -> Result<Removed> {
+    let alone = no_engine(state);
+    // A removal a crash left half done: finished first (its pair's ID may be
+    // the one a drive added later gets), unless an engine runs: it is its own.
+    if alone.is_some() {
+        crate::drive::finish_removals(state, None, std::time::Duration::ZERO);
+    }
+    let Some(removal) = forget_drive(state, pair)? else {
+        return Ok(Removed::Done(0));
+    };
+    if alone.is_none() {
+        return Ok(Removed::Handed {
+            aside: removal.aside,
+        });
+    }
+    let moved = finish_drive(state, &removal)?;
+    drop(alone);
+    Ok(Removed::Done(moved))
+}
+
+/// A drive removed by the engine's own process (Windows' move of 1.3.x
+/// drives, which adds the drive again right after): never handed over, since
+/// the process is the one that would finish it.
+#[cfg(windows)]
+pub(crate) fn remove_drive_here(state: &State, pair: &Pair) -> Result<usize> {
+    // Before the journal exists: the engine's finisher, which takes it up
+    // later, isn't finishing it at the same time.
+    let _one = crate::drive::FINISHING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match forget_drive(state, pair)? {
+        Some(removal) => finish_drive(state, &removal),
+        None => Ok(0),
+    }
+}
+
+/// The drive's removal journaled, then its pair out of the state: nothing is
+/// moved or deleted yet. `None`: a state with no file, nothing to journal.
+#[cfg(any(target_os = "linux", windows))]
+fn forget_drive(state: &State, pair: &Pair) -> Result<Option<crate::drive::Removal>> {
     let (Some(backing), Some(journal)) = (
         crate::drive::root_of(state, pair),
         crate::drive::journal(state, pair.id),
     ) else {
         state.remove_pair(pair)?;
-        return Ok(0);
+        return Ok(None);
     };
-    let waiting = crate::drive::not_on_server(state, pair, &backing)?;
+    let synced = crate::drive::synced_files(state, pair)?;
     let folder = state
         .account(pair.account)?
         .map(|a| a.default_folder)
@@ -989,24 +1084,35 @@ fn remove_drive(state: &State, pair: &Pair) -> Result<usize> {
         library: pair.library,
         journal,
         mount: pair.path.clone(),
-        backing: backing.clone(),
+        backing,
         aside: folder.join(format!("{} (not uploaded)", pair.library_name)),
-        waiting,
+        account: Some(pair.account),
+        synced,
     };
-    let failed = |e: std::io::Error| {
-        OpError::Refused(format!(
-            "the drive's files in {} not all moved out ({e}): its edits stay there",
-            backing.display()
-        ))
-    };
-    removal.begin().map_err(failed)?;
+    removal.begin().map_err(|e| failed_removal(&removal, e))?;
     state.remove_pair(pair)?;
     crate::crash_point("drive-removal-forgotten");
-    let moved = removal.finish().map_err(failed)?;
+    Ok(Some(removal))
+}
+
+/// A journaled removal finished: how many files were kept.
+#[cfg(any(target_os = "linux", windows))]
+fn finish_drive(state: &State, removal: &crate::drive::Removal) -> Result<usize> {
+    let moved = removal.finish().map_err(|e| failed_removal(removal, e))?;
     // The last drive: its entry goes with it (Windows' sync root).
     #[cfg(windows)]
     crate::drive::cloud::release(state);
+    #[cfg(not(windows))]
+    let _ = state;
     Ok(moved)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn failed_removal(removal: &crate::drive::Removal, e: std::io::Error) -> OpError {
+    OpError::Refused(format!(
+        "the drive's files in {} not all moved out ({e}): its edits stay there",
+        removal.backing.display()
+    ))
 }
 
 /// Removes an account: its pairs (files kept or deleted as `remove`), then
@@ -1018,7 +1124,7 @@ pub async fn remove_account(state: &State, account: &Account, delete_files: bool
         .into_iter()
         .filter(|p| p.account == account.id)
     {
-        kept += remove(state, &pair, delete_files)?;
+        kept += remove(state, &pair, delete_files)?.kept();
     }
     // Best effort (offline: it stays listed in the web app, to revoke there).
     if let Ok(client) = client(account) {
@@ -1225,17 +1331,12 @@ pub fn free(state: &State, path: &Path) -> Result<Pair> {
     crate::drive::cloud::pin(&pair.path.join(&rest), false)
         .map_err(|e| OpError::Refused(format!("{}: {e}", path.display())))?;
     state.set_free(pair.id, entry.node)?;
-    // Not mounted: nothing can be open. On Windows, here at once: it refuses
-    // to evict a file another process has open (that one waits for the
-    // engine).
-    #[cfg(target_os = "linux")]
-    let here = pair
-        .path
-        .parent()
-        .is_none_or(|drives| !crate::drive::fuse::mounted(drives));
-    #[cfg(windows)]
-    let here = true;
-    if here {
+    // No engine running (its lock on the state, whatever its mount namespace:
+    // not `/proc/self/mounts`): nothing serves the drive, so nothing can be
+    // open, and it is evicted here, the lock held meanwhile. With one, it
+    // evicts on its next pass, an open file once it is closed.
+    let alone = no_engine(state);
+    if alone.is_some() {
         crate::drive::free_now(state, &pair, None)?;
     }
     Ok(pair)
@@ -1295,6 +1396,32 @@ pub fn find_account(state: &State, which: Option<&str>) -> Result<Account> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine is told by the lock it holds on the state: taken by someone
+    /// else, whatever process or mount namespace, it runs; free, none does,
+    /// and holding it keeps one from starting.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn an_engine_is_told_by_the_lock_on_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let state = State::open(&path).unwrap();
+        let alone = no_engine(&state);
+        assert!(matches!(alone, Some(Some(_))), "nothing ran");
+        // Held by the caller: an engine can't start, and a second look says
+        // one runs (as it would for a lock held by an engine).
+        let refused = crate::lock(&path).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(no_engine(&state).is_none());
+        drop(alone);
+        assert!(no_engine(&state).is_some(), "the lock was given back");
+        // A state with no file has no engine to ask.
+        assert!(matches!(no_engine(&State::memory().unwrap()), Some(None)));
+        // An engine running: its lock.
+        let engine = crate::lock(&path).unwrap();
+        assert!(no_engine(&state).is_none());
+        drop(engine);
+    }
 
     /// A drive's folder name: the library's; on a clash its organization's
     /// too; then the account's email; then numbered. Names clash as

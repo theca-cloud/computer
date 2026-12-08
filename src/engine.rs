@@ -117,9 +117,21 @@ pub async fn run(
 ) -> Result<(), EngineError> {
     let mut running: HashMap<i64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut woken = handle.woken.subscribe();
-    // Drive removals a crash left half done.
+    // Drive removals a crash left half done, and the ones other processes
+    // hand over from now on (`ops::remove` with this engine running).
     #[cfg(any(target_os = "linux", windows))]
-    crate::drive::finish_removals(&State::open(&state_path)?);
+    crate::drive::finish_removals(
+        &State::open(&state_path)?,
+        Some(&handle.drives),
+        Duration::ZERO,
+    );
+    #[cfg(any(target_os = "linux", windows))]
+    let finisher = tokio::spawn(finish_handed_over(
+        state_path.clone(),
+        handle.drives.clone(),
+        handle.updates.clone(),
+        shutdown.clone(),
+    ));
     loop {
         let accounts = State::open(&state_path)?.accounts()?;
         running.retain(|id, task| {
@@ -182,7 +194,10 @@ pub async fn run(
     // The drives' entry ends with the engine: the mount unmounted, the sync
     // root disconnected (it stays registered).
     #[cfg(any(target_os = "linux", windows))]
-    handle.drives.shutdown();
+    {
+        let _ = tokio::time::timeout_at(deadline, finisher).await;
+        handle.drives.shutdown();
+    }
     // macOS keeps the domain listed whatever happens to Theca: said so, by
     // disconnecting it, once nothing answers for it (a crash leaves it
     // connected, as before).
@@ -200,6 +215,46 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_secs(15), disconnected).await;
     }
     Ok(())
+}
+
+/// The drive removals other processes hand over (`ops::remove` while this
+/// engine runs, which only journals them), finished by the process that serves
+/// the drives, the one place that can stop serving one: a look at the journal
+/// folder every second, which costs one `read_dir`; a removal that can't be
+/// finished (the disk's) is tried again after a minute, not every second.
+#[cfg(any(target_os = "linux", windows))]
+async fn finish_handed_over(
+    state_path: PathBuf,
+    drives: Arc<drive::Drives>,
+    updates: broadcast::Sender<Update>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    // Its notices reach the app as the engines' do.
+    let state = match State::open(&state_path) {
+        Ok(state) => Arc::new(state.with_updates(updates)),
+        Err(e) => {
+            tracing::warn!("drive removals handed over won't be finished: {e}");
+            return;
+        }
+    };
+    loop {
+        let mut wait = Duration::from_secs(1);
+        if drive::removals_waiting(&state, drive::HANDED_OVER_AFTER) {
+            let (state, drives) = (state.clone(), drives.clone());
+            let all = tokio::task::spawn_blocking(move || {
+                drive::finish_removals(&state, Some(&drives), drive::HANDED_OVER_AFTER)
+            })
+            .await
+            .unwrap_or(false);
+            if !all {
+                wait = Duration::from_secs(60);
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
 }
 
 /// The account's engine stopped on an error (started again within 30 s):

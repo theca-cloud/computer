@@ -1578,7 +1578,11 @@ fn open_folder(app: AppHandle, pair: i64) -> Answer<()> {
 fn remove(app: AppHandle, pair: i64, delete_files: bool) -> Answer<usize> {
     let state = state(&app);
     let pair = state.pair(pair).map_err(err)?.ok_or("no such folder")?;
-    ops::remove(&state, &pair, delete_files).map_err(err)
+    // The count when it is known: a drive's removal is finished by this
+    // process's engine a moment later, with a notice.
+    ops::remove(&state, &pair, delete_files)
+        .map(|removed| removed.kept())
+        .map_err(err)
 }
 
 /// Pauses or resumes a pair, or every pair (`pair` none).

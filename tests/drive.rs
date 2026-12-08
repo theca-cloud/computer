@@ -193,10 +193,9 @@ async fn drives_are_folders_of_one_sync_root() {
     // The last takes the sync root and the folder.
     std::fs::remove_file(&loose).unwrap();
     theca::ops::remove(&state, &two, false).unwrap();
-    // Once the engines have closed the connection: one that stopped on a
-    // removal under its feet (theca/computer#113) does so after its retry
-    // 30 s later.
-    eventually_within(90, "the sync root and the folder taken", || async {
+    // Once the engines have closed the connection (an engine that stopped on
+    // a removal under its feet took 30 s: theca/computer#113).
+    eventually("the sync root and the folder taken", || async {
         !theca::drive::cloud::registered(&state) && !drives.exists()
     })
     .await;
@@ -880,9 +879,167 @@ async fn removing_a_drive_keeps_only_what_isnt_uploaded() {
     assert_eq!(read(&aside.join(".thecaignore")), "build/\n");
     #[cfg(unix)]
     assert!(aside.join("link").symlink_metadata().unwrap().is_symlink());
-    assert_eq!(kept, if cfg!(unix) { 5 } else { 4 });
+    // No engine ran: finished here, not handed over.
+    assert_eq!(
+        kept,
+        theca::ops::Removed::Done(if cfg!(unix) { 5 } else { 4 })
+    );
     assert!(!backing.exists());
     assert!(state.pairs().unwrap().is_empty());
+}
+
+/// A drive removed by `theca remove` while Theca runs (theca/computer#53): the
+/// CLI hands the removal over and waits, and the engine withdraws the drive
+/// before it finishes the removal. A program that has a file of the drive
+/// open and writes through it meanwhile (or saves a new file) either gets an
+/// error, or finds what it wrote in `<library> (not uploaded)`; after the
+/// withdrawal it always gets an error, never a silent loss into a file
+/// already deleted.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_drive_while_theca_runs_loses_no_edit_saved_meanwhile() {
+    use std::os::unix::fs::FileExt;
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive_without_keychain("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    // A program has the file open for writing (the mount downloads it).
+    let path = folder.join("a.txt");
+    let open = Arc::new(
+        in_drive("a.txt opened", move || {
+            std::fs::OpenOptions::new().write(true).open(&path)
+        })
+        .await
+        .unwrap(),
+    );
+    // `theca remove` beside the running engine: it hands the removal over and
+    // waits for it to finish, and the program goes on writing meanwhile.
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_theca"))
+        .arg("--state")
+        .arg(&d.state_path)
+        .args(["remove", "Docs"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The program writes through its handle, and saves a new file (a
+    // temporary name renamed over), as soon as it can: the drive is still
+    // served (what it wrote is kept) or already withdrawn (it is refused).
+    let (handle, save) = (open.clone(), folder.clone());
+    let (wrote, saved) = in_drive("written through the open file", move || {
+        let wrote = handle.write_all_at(b"edited, longer", 0);
+        let saved = std::fs::write(save.join(".saved.tmp"), "saved")
+            .and_then(|()| std::fs::rename(save.join(".saved.tmp"), save.join("saved.txt")));
+        (wrote, saved)
+    })
+    .await;
+    let out = tokio::task::spawn_blocking(move || cli.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let aside = d.account.default_folder.join("Docs (not uploaded)");
+    // Waited for: the drive is gone when the command returns.
+    assert!(
+        said.contains("Removed;") && said.contains(&aside.display().to_string()),
+        "{said}"
+    );
+    eventually("the removal finished by the engine", || async {
+        !backing.exists() && !backing.with_extension("removal").exists()
+    })
+    .await;
+    if wrote.is_ok() {
+        assert_eq!(read(&aside.join("a.txt")), "edited, longer");
+    }
+    if saved.is_ok() {
+        assert_eq!(read(&aside.join("saved.txt")), "saved");
+    }
+    if wrote.is_ok() || saved.is_ok() {
+        assert!(
+            d.notices()
+                .iter()
+                .any(|n| n.contains("A removed drive had")),
+            "{:?}",
+            d.notices()
+        );
+    }
+    // Withdrawn now: the folder is gone from the drives folder, and a write
+    // through the handle is refused instead of lost.
+    let handle = open.clone();
+    let late = in_drive("written after the removal", move || {
+        handle.write_all_at(b"late", 0)
+    })
+    .await;
+    assert!(late.is_err(), "a write after the removal was accepted");
+    let gone = folder.clone();
+    assert!(!in_drive("the folder looked for", move || gone.exists()).await);
+    d.stop().await;
+}
+
+/// A drive added again while an engine still has the removal of the one before
+/// to finish: the pair table gives the highest ID back, and the new drive
+/// would be served from the folder the engine is emptying, its files moved out
+/// as the old drive's (theca/computer#53). Refused while an engine holds the
+/// state (its lock stands in for one that isn't visible here, as the engine
+/// of a service is); once none does, `add` finishes the removal first.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_isnt_added_over_the_removal_of_the_one_before() {
+    use theca::state::Mode;
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive_without_keychain("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+    let (state, pair) = (d.state(), d.pair());
+    let journal = backing.with_extension("removal");
+    let engine = theca::lock(&d.state_path).unwrap();
+    let removed = theca::ops::remove(&state, &pair, false).unwrap();
+    assert!(
+        matches!(removed, theca::ops::Removed::Handed { .. }),
+        "{removed:?}"
+    );
+    assert!(
+        journal.exists() && backing.exists(),
+        "waiting for its engine"
+    );
+    let library = w.library.id.to_string();
+    let add = || theca::ops::add(&state, &d.account, &library, None, false, Mode::Drive);
+    let refused = add().await.unwrap_err();
+    assert!(
+        refused.to_string().contains("removal of an earlier drive"),
+        "{refused}"
+    );
+    assert!(state.pairs().unwrap().is_empty(), "left behind: {refused}");
+    assert!(journal.exists() && backing.exists(), "not its to finish");
+    // Nobody runs: the removal is finished first, and the drive is added.
+    drop(engine);
+    add().await.unwrap();
+    assert_eq!(state.pairs().unwrap().len(), 1);
+    assert!(!journal.exists());
 }
 
 /// `theca free`: a running engine evicts at once (within seconds), a file
@@ -948,6 +1105,50 @@ async fn free_frees_now() {
         "{refused}"
     );
     assert_eq!(read(&backing.join("b.txt")), "edited, not uploaded");
+}
+
+/// `theca free` tells a running engine by its lock on the state, not by the
+/// mount it can see: one in another mount namespace (a service with
+/// `PrivateMounts`) serves files this process sees none of, and evicting from
+/// here would pull them from under it (theca/computer#53). The file is left
+/// to it, marked freed; with no engine, it goes at once.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn free_leaves_the_eviction_to_an_engine_whose_mount_it_cant_see() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    let path = folder.join("a.txt");
+    in_drive("a.txt opened", move || {
+        std::fs::read_to_string(path).unwrap()
+    })
+    .await;
+    assert!(!is_placeholder(&backing.join("a.txt")), "downloaded");
+    d.stop().await;
+    let (state, pair) = (d.state(), d.pair());
+    // An engine on this state, with no mount here to be seen: its lock.
+    let engine = theca::lock(&d.state_path).unwrap();
+    theca::ops::free(&state, &folder.join("a.txt")).unwrap();
+    assert!(
+        !is_placeholder(&backing.join("a.txt")),
+        "evicted from under a running engine"
+    );
+    assert_eq!(state.freed(pair.id).unwrap().len(), 1, "left to the engine");
+    drop(engine);
+    // Nobody runs: here and now.
+    theca::ops::free(&state, &folder.join("a.txt")).unwrap();
+    assert!(is_placeholder(&backing.join("a.txt")));
+    assert!(state.freed(pair.id).unwrap().is_empty());
 }
 
 /// A file made in the drive, uploaded, kept, then freed: it stays freed
