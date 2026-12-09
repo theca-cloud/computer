@@ -400,6 +400,194 @@ fn an_answer_given_elsewhere_counts_in_a_running_process() {
     assert_eq!(captured(|| failure("on again, said elsewhere")).len(), 1);
 }
 
+/// The messages of an event's breadcrumbs, in order.
+fn crumbs(event: &Event<'static>) -> Vec<String> {
+    event
+        .breadcrumbs
+        .values
+        .iter()
+        .filter_map(|b| b.message.clone())
+        .collect()
+}
+
+/// A report carries the warnings logged since the "yes", never those from before it
+/// (theca/computer#146), the "yes" given in another process included.
+#[test]
+fn the_warnings_from_before_the_yes_never_ride_on_the_first_report() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    State::open(&path).unwrap();
+    let _reporting = errors::init(&path, None);
+
+    let events = captured(|| {
+        tracing::warn!(target: "theca::engine", "before the yes");
+        assert!(
+            theca(&path, None, &["error-reports", "on"])
+                .status
+                .success()
+        );
+        tracing::warn!(target: "theca::engine", "after the yes");
+        failure("the first report");
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(crumbs(&events[0]), ["after the yes"], "{events:?}");
+}
+
+/// Off, then on again, starts the count again: what was logged in between, or before, is not
+/// the reports'.
+#[test]
+fn turned_off_and_on_again_only_the_warnings_since_the_last_yes_ride() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    let state = State::open(&path).unwrap();
+    let _reporting = errors::init(&path, None);
+
+    let events = captured(|| {
+        errors::set(&state, Choice::On).unwrap();
+        tracing::warn!(target: "theca::engine", "during the first yes");
+        errors::set(&state, Choice::Off).unwrap();
+        tracing::warn!(target: "theca::engine", "while it was off");
+        errors::set(&state, Choice::On).unwrap();
+        tracing::warn!(target: "theca::engine", "since the second yes");
+        failure("the report");
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(crumbs(&events[0]), ["since the second yes"], "{events:?}");
+}
+
+/// A "yes" given by 1.6.x or older has no time: its warnings are kept (a process of this
+/// version started after it), and an older binary reading a state with a time is not our
+/// concern here (it ignores the row).
+#[test]
+fn a_yes_with_no_time_keeps_every_warning() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    // The state as 1.6.x left it
+    seed(
+        &path,
+        &[
+            ("error_reports", "on"),
+            ("error_id", &Uuid::new_v4().to_string()),
+        ],
+    );
+    let _reporting = errors::init(&path, None);
+
+    let events = captured(|| {
+        tracing::warn!(target: "theca::engine", "a warning");
+        failure("a report");
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(crumbs(&events[0]), ["a warning"], "{events:?}");
+}
+
+/// A time that can't be read (a state edited by hand, a truncated row) is no reason to let
+/// what came before the yes out: it counts as now, and the warnings before it are dropped.
+#[test]
+fn a_time_that_cannot_be_read_drops_every_warning() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    seed(
+        &path,
+        &[
+            ("error_reports", "on"),
+            ("error_id", &Uuid::new_v4().to_string()),
+            ("error_reports_since", "yesterday, around noon"),
+        ],
+    );
+    let _reporting = errors::init(&path, None);
+
+    let events = captured(|| {
+        tracing::warn!(target: "theca::engine", "a warning");
+        failure("a report");
+    });
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(crumbs(&events[0]).is_empty(), "{events:?}");
+}
+
+/// An answer interrupted halfway (a write that failed, a process killed) leaves the state
+/// with an id and no time, or with an old id and time under an `off`: turning the reports on
+/// again starts over, with a new id and a time of now, so nothing from before leaves.
+#[test]
+fn turning_on_after_an_interrupted_answer_starts_the_count_again() {
+    let _turn = turn();
+    let old_time = "2020-01-01T00:00:00.000000000Z";
+    let old_id = Uuid::new_v4().to_string();
+    let read = |path: &Path| State::stored_settings(path);
+    let on_over = |rows: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        seed(&path, rows);
+        errors::set(&State::open(&path).unwrap(), Choice::On).unwrap();
+        let after = read(&path);
+        (after, dir)
+    };
+
+    // The id was written, the time was not, and the answer never was
+    let (after, _dir) = on_over(&[("error_id", &old_id)]);
+    assert!(after.contains_key("error_reports_since"), "{after:?}");
+    assert_eq!(after.get("error_reports").map(String::as_str), Some("on"));
+
+    // `off` was written, and erasing the id and the time failed
+    let (after, _dir) = on_over(&[
+        ("error_reports", "off"),
+        ("error_id", &old_id),
+        ("error_reports_since", old_time),
+    ]);
+    assert_ne!(
+        after.get("error_reports_since").map(String::as_str),
+        Some(old_time)
+    );
+    assert_ne!(after.get("error_id"), Some(&old_id));
+    assert_eq!(after.get("error_reports").map(String::as_str), Some("on"));
+}
+
+/// The settings rows as a state left them, written under the schema of a fresh one.
+fn seed(path: &Path, rows: &[(&str, &str)]) {
+    State::open(path).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    for (key, value) in rows {
+        db.execute(
+            "INSERT INTO setting (key, value) VALUES (?1, ?2)",
+            (key, value),
+        )
+        .unwrap();
+    }
+}
+
+/// The time of the "yes" is written with the id: a time in UTC, kept while it is on, replaced by
+/// a new one when it is turned on again, gone with the id.
+#[test]
+fn the_time_of_the_yes_lives_and_dies_with_the_id() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    let state = State::open(&path).unwrap();
+    let since = || {
+        State::stored_settings(&path)
+            .get("error_reports_since")
+            .cloned()
+    };
+    assert_eq!(since(), None, "not asked");
+
+    errors::set(&state, Choice::On).unwrap();
+    let first = since().expect("a time with the yes");
+    assert!(first.ends_with('Z'), "UTC: {first}");
+    chrono::DateTime::parse_from_rfc3339(&first).expect("RFC 3339");
+    // On again: the same yes
+    errors::set(&state, Choice::On).unwrap();
+    assert_eq!(since(), Some(first.clone()));
+
+    errors::set(&state, Choice::Off).unwrap();
+    assert_eq!(since(), None, "off erases it with the id");
+    errors::set(&state, Choice::On).unwrap();
+    let second = since().expect("a new time");
+    assert_ne!(first, second);
+}
+
 /// What `a_panic_delays_the_exit_by_two_seconds_at_most` runs as its child: a process that
 /// reports (or not) to the DSN it is given, and panics.
 fn panic_as_the_child(state: &str, dsn: &str) -> ! {

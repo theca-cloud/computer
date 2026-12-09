@@ -12,7 +12,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use sentry::protocol::{Breadcrumb, Context, Event, Stacktrace, User, Value};
 use sentry::{ClientOptions, Transport, TransportFactory, TransportOptions};
@@ -42,6 +42,12 @@ pub const DEFAULT_DSN: Option<&str> = if cfg!(debug_assertions) {
 const CHOICE: &str = "error_reports";
 /// The setting: the random id of this computer's reports, while they are on.
 const ID: &str = "error_id";
+/// The setting: when the id was made (RFC 3339, UTC, to the nanosecond), so when the "yes" was
+/// given: the warnings logged before it are not the reports' to carry. Missing on a "yes" from
+/// 1.6.x or older: all of them are kept then (a process of this version started after it).
+/// A 1.6.x that turns the reports off and on again leaves the old time in place (it doesn't
+/// know the row): the warnings of the time they were off then ride on the next report.
+const SINCE: &str = "error_reports_since";
 /// A report that leaves no later than this after its event, or is given up.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the process waits for the reports it has queued when it stops.
@@ -67,12 +73,18 @@ pub fn error_id(state: &State) -> state::Result<Option<Uuid>> {
     Ok(state.setting(ID)?.and_then(|id| id.parse().ok()))
 }
 
-/// Records the answer. On makes an id if there is none (a new one each time it is turned on:
-/// nothing links it to an earlier one); off erases it.
+/// Records the answer. Turning the reports on (they were not, or there is no id) makes an id and
+/// the time of the yes (a new id each time: nothing links it to an earlier one); off erases both.
+/// The writes are separate, in an order that an interruption (a write that fails, a process
+/// killed) can't turn into a "yes" with no time: the time first, then the id, then the answer,
+/// which is what a process reads the others by. A retry finds the answer still not `on`, and
+/// starts over. Already on, nothing changes: a "yes" from 1.6.x keeps having no time.
 pub fn set(state: &State, choice: Choice) -> state::Result<()> {
     match choice {
         Choice::On => {
-            if error_id(state)?.is_none() {
+            if self::choice(state)? != Some(Choice::On) || error_id(state)?.is_none() {
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                state.set_setting(SINCE, &now)?;
                 state.set_setting(ID, &Uuid::new_v4().to_string())?;
             }
             state.set_setting(CHOICE, choice.as_str())?;
@@ -80,6 +92,7 @@ pub fn set(state: &State, choice: Choice) -> state::Result<()> {
         Choice::Off => {
             state.set_setting(CHOICE, choice.as_str())?;
             state.clear_setting(ID)?;
+            state.clear_setting(SINCE)?;
         }
     }
     Ok(())
@@ -128,9 +141,10 @@ pub fn settle(
 /// The state the SDK's events are let out by.
 static STATE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// The id the reports carry now: there while the answer in the state file is `on`. A state
-/// that can't be read says none (nothing leaves).
-fn reporter() -> Option<Uuid> {
+/// The id the reports carry now, and since when they are on: there while the answer in the
+/// state file is `on`. A state that can't be read says none (nothing leaves); a "yes" with no
+/// time (1.6.x's) has none; a time that can't be read is now, which drops what came before.
+fn reporter() -> Option<(Uuid, Option<SystemTime>)> {
     let path = STATE
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -139,7 +153,11 @@ fn reporter() -> Option<Uuid> {
     if Choice::parse(stored.get(CHOICE)?) != Ok(Choice::On) {
         return None;
     }
-    stored.get(ID)?.parse().ok()
+    let since = stored.get(SINCE).map(|time| {
+        chrono::DateTime::parse_from_rfc3339(time)
+            .map_or_else(|_| SystemTime::now(), SystemTime::from)
+    });
+    Some((stored.get(ID)?.parse().ok()?, since))
 }
 
 /// The started SDK's client; dropping it is the end of the reports.
@@ -219,10 +237,19 @@ impl TransportFactory for Transports {
     }
 }
 
-/// What the SDK calls on every event: it leaves while the reports are on, sanitised. The state
-/// is read each time (errors are rare): an answer changed elsewhere counts at once.
+/// What the SDK calls on every event: it leaves while the reports are on, sanitised, with the
+/// breadcrumbs since the "yes" only (the SDK records them whatever the answer is). The state is
+/// read each time (errors are rare): an answer changed elsewhere counts at once.
 pub fn before_send(event: Event<'static>) -> Option<Event<'static>> {
-    Some(sanitize(event, reporter()?))
+    let (id, since) = reporter()?;
+    let mut event = sanitize(event, id);
+    if let Some(since) = since {
+        event
+            .breadcrumbs
+            .values
+            .retain(|crumb| crumb.timestamp >= since);
+    }
+    Some(event)
 }
 
 /// Whether there is somewhere to report to.
