@@ -576,6 +576,61 @@ async fn a_drive_shows_everything_and_fetches_what_is_opened() {
     .await;
 }
 
+/// A kept folder's file downloading in a drive's round is what is left to
+/// transfer there: counted by its size, while the placeholders beside it (a
+/// name, a size, no content) are not.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_folder_downloading_is_counted_and_the_placeholders_are_not() {
+    if !fuse() {
+        return;
+    }
+    const MIB: usize = 1024 * 1024;
+    let (w, wire) = world_cut().await;
+    let s = w.device("sync").await;
+    s.write("other.txt", "listed, never opened");
+    let big = noise(32 * MIB);
+    std::fs::create_dir_all(s.path("k")).unwrap();
+    std::fs::write(s.path("k/big.bin"), &big).unwrap();
+    settle(&s.path("k/big.bin"));
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let backing = d.backing();
+    eventually("everything as placeholders", || async {
+        is_placeholder(&backing.join("other.txt")) && is_placeholder(&backing.join("k/big.bin"))
+    })
+    .await;
+    assert_eq!(d.progress(), None, "listing placeholders transfers nothing");
+
+    // A file arrives while the drive is off, and its folder is kept: the
+    // drive's next round plans a placeholder and a download together.
+    d.stop().await;
+    s.write("late.txt", "arrived while the drive was off");
+    w.converge(&[&s]).await;
+    theca::ops::keep(&d.state(), &d.folder.join("k"), true).unwrap();
+    // A few chunks through, then a stall.
+    wire.budget
+        .store(8 * MIB, std::sync::atomic::Ordering::SeqCst);
+    d.restart();
+    eventually("the kept file downloading", || async {
+        d.progress()
+            .is_some_and(|c| c.bytes_done > 0 && c.bytes_done < c.bytes)
+    })
+    .await;
+    let held = d.progress().unwrap();
+    assert_eq!((held.files, held.bytes), (1, big.len() as u64), "{held:?}");
+
+    wire.budget
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    eventually("the round ended", || async { d.progress().is_none() }).await;
+    eventually("the kept file downloaded", || async {
+        !is_placeholder(&backing.join("k/big.bin"))
+    })
+    .await;
+    assert!(is_placeholder(&backing.join("other.txt")));
+    assert!(is_placeholder(&backing.join("late.txt")), "it arrived");
+}
+
 /// What the drive's folder lists, through the mount.
 async fn listed(folder: &Path) -> BTreeSet<String> {
     let folder = folder.to_owned();

@@ -574,19 +574,6 @@ async fn a_failing_upload_is_listed() {
 
 // The guards that already worked, each with a test that fails without it.
 
-/// Bytes nobody can compress: every chunk of them is uploaded and fetched.
-fn noise(len: usize) -> Vec<u8> {
-    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
 /// The visible names in a folder (a download's part file is hidden).
 fn visible(folder: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(folder)

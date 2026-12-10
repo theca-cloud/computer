@@ -21,12 +21,18 @@ use crate::keychain::{self, KeychainError};
 use crate::local;
 use crate::ops;
 use crate::plan::{Action, Input, plan};
+use crate::progress::{Counts, Tally};
 use crate::state::{
     Account, Mode, NewLibraries, Offer, Pair, RemoteState, State, StateError, Stop, Update,
 };
 
 /// A full scan even without any sign of change: watchers drop events.
 const FULL_SCAN: Duration = Duration::from_secs(3600);
+
+/// How often a running round says where its transfers stand to the window,
+/// and how often it writes that to the state (for `theca status`).
+const SAY_EVERY: Duration = Duration::from_millis(250);
+const WRITE_EVERY: Duration = Duration::from_secs(1);
 /// A round asking for another (a file still being written, the network).
 const RETRY: Duration = Duration::from_secs(5);
 /// How long a node changed by this client is checked against the server
@@ -117,6 +123,9 @@ pub async fn run(
 ) -> Result<(), EngineError> {
     let mut running: HashMap<i64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut woken = handle.woken.subscribe();
+    // No round of an earlier engine runs: what it left (a crash, a kill) is
+    // not a sync in progress.
+    State::open(&state_path)?.clear_all_progress()?;
     // Drive removals a crash left half done, and the ones other processes
     // hand over from now on (`ops::remove` with this engine running).
     #[cfg(any(target_os = "linux", windows))]
@@ -1721,10 +1730,12 @@ impl Follower {
         let busy = self.mounts.get(&p.id).map(|m| &m.busy);
         #[cfg(not(any(target_os = "linux", windows)))]
         let busy = None;
-        let outcome = Executor::new(&self.client, &self.state, &p, &self.cancel, &self.stopping)?
+        let tally = Tally::planned(&plan, &scan);
+        let executor = Executor::new(&self.client, &self.state, &p, &self.cancel, &self.stopping)?
             .with_busy(busy)
-            .run(plan, &scan)
-            .await?;
+            .with_progress(tally.as_ref());
+        let outcome =
+            transferring(&self.state, p.id, tally.as_ref(), executor.run(plan, &scan)).await?;
         let recent = self.recent.entry(p.id).or_default();
         for node in &outcome.touched {
             recent.insert(*node, Instant::now());
@@ -2041,6 +2052,86 @@ fn in_trash(path: &Path) -> bool {
         let c = c.as_os_str().to_string_lossy().to_lowercase();
         c == ".trash" || c == "trash" || c == "$recycle.bin" || c.starts_with(".trash-")
     })
+}
+
+/// What says a round no longer transfers, however it ends: the window is told
+/// and the row goes. It is a guard because the engine's task may be aborted
+/// (its account signed out or removed) with the round in the middle, which no
+/// code after the round's end would see; only a crash or a kill leaves a row
+/// behind, for the next engine to clear.
+struct Transferring<'a> {
+    state: &'a State,
+    pair: i64,
+}
+
+impl Drop for Transferring<'_> {
+    fn drop(&mut self) {
+        self.state.publish(Update::Progress {
+            pair: self.pair,
+            progress: None,
+        });
+        if let Err(e) = self.state.clear_progress(self.pair) {
+            tracing::warn!(pair = self.pair, "the progress wasn't cleared: {e}");
+        }
+    }
+}
+
+/// Runs a round's executor, saying where its transfers stand while it does
+/// (`tally`, none when nothing transfers): to the window every 250 ms when
+/// it moved, to the state every second (for `theca status`), and that it is
+/// over when it ends, however it ends (`Transferring`).
+async fn transferring(
+    state: &State,
+    pair: i64,
+    tally: Option<&Tally>,
+    run: impl std::future::Future<Output = crate::state::Result<crate::exec::Outcome>>,
+) -> crate::state::Result<crate::exec::Outcome> {
+    let Some(tally) = tally else {
+        return run.await;
+    };
+    let write = |counts: &Counts| {
+        if let Err(e) = state.set_progress(pair, counts) {
+            tracing::warn!(pair, "the progress wasn't written: {e}");
+        }
+    };
+    let mut said = tally.counts();
+    write(&said);
+    let _over = Transferring { state, pair };
+    state.publish(Update::Progress {
+        pair,
+        progress: Some(said),
+    });
+    let (mut stored, mut stored_at) = (said, Instant::now());
+    let mut tick = tokio::time::interval(SAY_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(run);
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut run => break outcome,
+            _ = tick.tick() => {
+                let now = tally.counts();
+                if now != said {
+                    state.publish(Update::Progress { pair, progress: Some(now) });
+                    said = now;
+                }
+                if now != stored && stored_at.elapsed() >= WRITE_EVERY {
+                    write(&now);
+                    (stored, stored_at) = (now, Instant::now());
+                }
+            }
+        }
+    };
+    // Where it ended, then (`_over`, as it goes) that it is over, then the row
+    // goes: whoever sees the row gone has been told. A last tick may not have
+    // said where it ended.
+    let last = tally.counts();
+    if last != said {
+        state.publish(Update::Progress {
+            pair,
+            progress: Some(last),
+        });
+    }
+    outcome
 }
 
 /// Whether a watcher event may mean a change: reads don't, a file closed

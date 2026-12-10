@@ -16,6 +16,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use theca_common::api;
 use uuid::Uuid;
 
+use crate::progress::Counts;
+
 mod migrations;
 
 /// A fresh state's schema, at `VERSION`. A change to it is a new migration
@@ -169,9 +171,18 @@ CREATE TABLE setting (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE progress (
+    pair INTEGER PRIMARY KEY REFERENCES pair ON DELETE CASCADE,
+    files INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    files_done INTEGER NOT NULL,
+    bytes_done INTEGER NOT NULL,
+    started_at INTEGER NOT NULL
+);
 "#;
 
-const VERSION: i32 = 6;
+const VERSION: i32 = 7;
 
 /// The oldest version migrated (`0.2.0`'s): before it, the schema was
 /// rewritten in place, and a state is deleted by hand.
@@ -179,11 +190,12 @@ const OLDEST: i32 = 2;
 
 /// The migration steps, from `OLDEST` + 1 up to `VERSION`: one per version,
 /// never edited once released (`scripts/ci.sh`).
-const STEPS: [fn(&rusqlite::Transaction<'_>) -> Result<()>; 4] = [
+const STEPS: [fn(&rusqlite::Transaction<'_>) -> Result<()>; 5] = [
     migrations::v3::migrate,
     migrations::v4::migrate,
     migrations::v5::migrate,
     migrations::v6::migrate,
+    migrations::v7::migrate,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +244,9 @@ pub enum Update {
     Offered { account: i64, libraries: Vec<Offer> },
     /// A library new to the account, listed (`notify`): an OS notification.
     NewLibrary { account: i64, name: String },
+    /// What a pair's running round has left to transfer, or (`None`) that it
+    /// no longer transfers.
+    Progress { pair: i64, progress: Option<Counts> },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -991,6 +1006,68 @@ impl State {
         Ok(())
     }
 
+    /// What the pair's running round has left to transfer, written for
+    /// `theca status`. Not published: the engine says it to the window as
+    /// often as the window can use, and writes it here less often.
+    pub fn set_progress(&self, pair: i64, counts: &Counts) -> Result<()> {
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        self.db().execute(
+            "INSERT INTO progress (pair, files, bytes, files_done, bytes_done, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (pair) DO UPDATE SET files = ?2, bytes = ?3,
+                 files_done = ?4, bytes_done = ?5, started_at = ?6",
+            params![
+                pair,
+                n(counts.files),
+                n(counts.bytes),
+                n(counts.files_done),
+                n(counts.bytes_done),
+                counts.started_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The pair's round no longer transfers.
+    pub fn clear_progress(&self, pair: i64) -> Result<()> {
+        self.db()
+            .execute("DELETE FROM progress WHERE pair = ?1", params![pair])?;
+        Ok(())
+    }
+
+    /// An engine starting: no round of an earlier one runs, whatever it left
+    /// (a crash, a kill).
+    pub fn clear_all_progress(&self) -> Result<()> {
+        self.db().execute("DELETE FROM progress", [])?;
+        Ok(())
+    }
+
+    /// The pairs whose round transfers now, by pair.
+    pub fn progress(&self) -> Result<Vec<(i64, Counts)>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT pair, files, bytes, files_done, bytes_done, started_at
+             FROM progress ORDER BY pair",
+        )?;
+        let rows = statement.query_map([], |r| {
+            let n = |i: usize| {
+                r.get::<_, i64>(i)
+                    .map(|v| u64::try_from(v).unwrap_or_default())
+            };
+            Ok((
+                r.get(0)?,
+                Counts {
+                    files: n(1)?,
+                    bytes: n(2)?,
+                    files_done: n(3)?,
+                    bytes_done: n(4)?,
+                    started_at: r.get(5)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// The account's engine stopped on `error`: said on the pair until its
     /// next activity.
     pub fn set_error(&self, pair: i64, error: &str) -> Result<()> {
@@ -1290,6 +1367,22 @@ impl State {
 
     pub fn set_drive_limit(&self, bytes: u64) -> Result<()> {
         self.set_setting("drive_limit", &bytes.to_string())
+    }
+
+    /// Whether the app says a sync finished and a new library by OS
+    /// notification: on unless the setting is `off` (a missing, unknown or
+    /// invalid value reads as the default). A stop and an update offered are
+    /// always notified; this is the one place that reads it.
+    pub fn notifications(&self) -> Result<bool> {
+        Ok(self.setting("notifications")?.as_deref() != Some("off"))
+    }
+
+    pub fn set_notifications(&self, on: bool) -> Result<()> {
+        if on {
+            self.clear_setting("notifications")
+        } else {
+            self.set_setting("notifications", "off")
+        }
     }
 
     /// The settings stored at `path`, read without opening the state (no
@@ -2159,6 +2252,22 @@ mod tests {
         state.set_drive_limit(5_000_000_000).unwrap();
         state.set_drive_limit(20_000_000_000).unwrap();
         assert_eq!(state.drive_limit().unwrap(), Some(20_000_000_000));
+    }
+
+    /// The OS notifications of a sync finished and a new library are on until
+    /// turned off; whatever else is stored reads as on (theca/computer#5).
+    #[test]
+    fn notifications_are_on_until_turned_off() {
+        let state = State::memory().unwrap();
+        assert!(state.notifications().unwrap());
+        state.set_notifications(false).unwrap();
+        assert!(!state.notifications().unwrap());
+        state.set_notifications(true).unwrap();
+        assert!(state.notifications().unwrap());
+        for other in ["", "on", "OFF", "false"] {
+            state.set_setting("notifications", other).unwrap();
+            assert!(state.notifications().unwrap(), "{other:?}");
+        }
     }
 
     /// A round still running when the base is forgotten (`locate`) doesn't

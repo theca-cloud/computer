@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::autostart;
 use crate::engine::{self, Handle};
 use crate::ops;
+use crate::progress::Counts;
 use crate::state::{Mode, NewLibraries, Notice, State, Update};
 
 /// What the app keeps.
@@ -28,6 +30,9 @@ struct App {
     stop: watch::Sender<bool>,
     /// The pairs whose stop was notified (once per stop).
     notified: Mutex<std::collections::HashSet<i64>>,
+    /// The stretch of syncing going on, for the notification that it is over
+    /// (`track_stretch`).
+    stretch: Mutex<crate::progress::Stretch>,
     /// The engine's task, while it runs: Quit waits for it to stop.
     running: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// The tray and the menu items it updates, when the desktop has one
@@ -128,6 +133,7 @@ pub fn run(
             engine: engine.clone(),
             stop,
             notified: Mutex::default(),
+            stretch: Mutex::default(),
             running: Mutex::new(None),
             tray: Mutex::new(None),
             #[cfg(feature = "self-update")]
@@ -143,6 +149,7 @@ pub fn run(
             status,
             set_statistics,
             set_error_reports,
+            set_notifications,
             libraries,
             first_step,
             proposed_folder,
@@ -636,6 +643,7 @@ fn state(app: &AppHandle) -> State {
 fn forward_updates(app: &AppHandle) {
     let mut updates = app.state::<App>().engine.updates.subscribe();
     let app = app.clone();
+    let mut tray_at = Instant::now();
     tauri::async_runtime::spawn(async move {
         loop {
             match updates.recv().await {
@@ -643,9 +651,22 @@ fn forward_updates(app: &AppHandle) {
                     if let Update::NewLibrary { name, .. } = &update {
                         notify_new_library(&app, name);
                     }
-                    if !matches!(update, Update::Offered { .. } | Update::NewLibrary { .. }) {
-                        refresh_tray(&app);
-                        notify_stops(&app);
+                    track_stretch(&app, &update);
+                    match update {
+                        Update::Offered { .. } | Update::NewLibrary { .. } => {}
+                        // Up to four a second, and the tray reads the row the
+                        // state has once a second: refreshed that often, and
+                        // when a round is over. No pair stops over it.
+                        Update::Progress { ref progress, .. } => {
+                            if progress.is_none() || tray_at.elapsed() >= Duration::from_secs(1) {
+                                refresh_tray(&app);
+                                tray_at = Instant::now();
+                            }
+                        }
+                        _ => {
+                            refresh_tray(&app);
+                            notify_stops(&app);
+                        }
                     }
                     let _ = app.emit("update", update);
                 }
@@ -875,6 +896,9 @@ fn notify_stops(app: &AppHandle) {
 /// answer; the window lists it.
 fn notify_new_library(app: &AppHandle, name: &str) {
     use tauri_plugin_notification::NotificationExt;
+    if !notifications_on(app) {
+        return;
+    }
     let _ = app
         .notification()
         .builder()
@@ -883,12 +907,78 @@ fn notify_new_library(app: &AppHandle, name: &str) {
         .show();
 }
 
+/// Whether the user turned off the notifications of a sync finished and a
+/// new library (a stop and an update waiting are always said).
+fn notifications_on(app: &AppHandle) -> bool {
+    state(app).notifications().unwrap_or(true)
+}
+
+/// A long sync's end, told once: the progress updates feed the stretch
+/// (`progress::Stretch`), and when no pair syncs any more it says what it
+/// did, if it was long and everything is up to date.
+fn track_stretch(app: &AppHandle, update: &Update) {
+    use tauri_plugin_notification::NotificationExt;
+    let now = chrono::Utc::now().timestamp_millis();
+    let a = app.state::<App>();
+    match update {
+        Update::Progress {
+            pair,
+            progress: Some(counts),
+        } => {
+            // The library's name is looked up the first time a round is seen.
+            let library = || {
+                state(app)
+                    .pairs()
+                    .ok()
+                    .and_then(|pairs| pairs.into_iter().find(|p| p.id == *pair))
+                    .map(|p| p.library_name)
+                    .unwrap_or_default()
+            };
+            a.stretch
+                .lock()
+                .expect("stretch")
+                .record(now, *pair, library, *counts);
+        }
+        // A round ends with its pair's activity; a pair paused or stopped
+        // meanwhile ends the stretch too.
+        Update::Activity { .. } | Update::Pairs => {
+            let Ok(pairs) = state(app).pairs() else {
+                return;
+            };
+            let running = pairs.iter().any(|p| {
+                !p.paused
+                    && p.stop.is_none()
+                    && matches!(p.activity.as_str(), "syncing" | "listing the library")
+            });
+            if running {
+                return;
+            }
+            let told = a.stretch.lock().expect("stretch").finish(now, |id| {
+                pairs.iter().any(|p| {
+                    p.id == id && !p.paused && p.stop.is_none() && p.activity == "up to date"
+                })
+            });
+            if let Some(text) = told
+                && notifications_on(app)
+            {
+                // The sentence names libraries, whose names a server chooses:
+                // the title is plain text, where a body may be read as markup
+                // (a link) by a Linux notification daemon.
+                let _ = app.notification().builder().title(text).show();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The tray's icon and summary: attention first (an account signed out, a
-/// pair stopped), then an update waiting, then syncing, then paused; and
+/// pair stopped), then an update waiting, then syncing (with what the
+/// running rounds have left to transfer, `transfers`), then paused; and
 /// whether clicking it installs (it names the update).
 fn summary(
     accounts: &[crate::state::Account],
     pairs: &[crate::state::Pair],
+    transfers: &[(i64, Counts)],
     waiting: Option<&str>,
 ) -> (Overall, String, bool) {
     if accounts.iter().any(|a| a.signed_out) {
@@ -909,7 +999,22 @@ fn summary(
         .iter()
         .any(|p| !p.paused && p.activity != "up to date" && p.activity != "waiting")
     {
-        (Overall::Syncing, "Syncing…".to_owned(), false)
+        let left = |of: fn(&Counts) -> u64| {
+            transfers
+                .iter()
+                .fold(0_u64, |sum, (_, c)| sum.saturating_add(of(c)))
+        };
+        let (files, bytes) = (left(Counts::files_left), left(Counts::bytes_left));
+        let said = if transfers.is_empty() {
+            "Syncing…".to_owned()
+        } else {
+            format!(
+                "Syncing: {}, {} left",
+                engine::plural(files as usize, "file"),
+                crate::size(i64::try_from(bytes).unwrap_or(i64::MAX)),
+            )
+        };
+        (Overall::Syncing, said, false)
     } else if !pairs.is_empty() && pairs.iter().all(|p| p.paused) {
         (Overall::Paused, "Paused".to_owned(), false)
     } else if pairs.is_empty() {
@@ -1054,7 +1159,8 @@ fn refresh_tray(app: &AppHandle) {
         .map(|w| w.manifest.version.clone());
     #[cfg(not(feature = "self-update"))]
     let waiting: Option<String> = None;
-    let (overall, summary, installs) = summary(&accounts, &pairs, waiting.as_deref());
+    let transfers = state.progress().unwrap_or_default();
+    let (overall, summary, installs) = summary(&accounts, &pairs, &transfers, waiting.as_deref());
     let paused = !pairs.is_empty() && pairs.iter().all(|p| p.paused);
     let now = (overall, summary, paused);
     if tray.shown.as_ref() == Some(&now) {
@@ -1110,6 +1216,8 @@ struct PairView {
     /// The account's engine stopped on it, until the pair's next activity.
     error: Option<String>,
     synced_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// What its running round has left to transfer: none while it doesn't.
+    progress: Option<Counts>,
     /// A drive's: none for a sync pair.
     drive: Option<DriveView>,
 }
@@ -1196,11 +1304,14 @@ struct Status {
     error_reports: Option<&'static str>,
     /// The id the error reports carry, while they are on.
     error_id: Option<String>,
+    /// Whether a sync finished and a new library are said by OS notification.
+    notifications: bool,
 }
 
 #[tauri::command]
 fn status(app: AppHandle) -> Answer<Status> {
     let state = state(&app);
+    let transfers = state.progress().map_err(err)?;
     Ok(Status {
         accounts: state
             .accounts()
@@ -1235,6 +1346,7 @@ fn status(app: AppHandle) -> Answer<Status> {
                 activity: p.activity,
                 error: p.error,
                 synced_at: p.synced_at,
+                progress: transfers.iter().find(|(id, _)| *id == p.id).map(|t| t.1),
             })
             .collect(),
         notices: state
@@ -1262,7 +1374,15 @@ fn status(app: AppHandle) -> Answer<Status> {
         error_id: crate::errors::error_id(&state)
             .map_err(err)?
             .map(|id| id.to_string()),
+        notifications: state.notifications().map_err(err)?,
     })
+}
+
+/// The OS notifications of a sync finished and a new library, on or off. A
+/// stop and an update waiting are said whatever this is.
+#[tauri::command]
+fn set_notifications(app: AppHandle, on: bool) -> Answer<()> {
+    state(&app).set_notifications(on).map_err(err)
 }
 
 /// The error reports, on or off: off erases the id, and nothing leaves from then on.
@@ -1756,22 +1876,8 @@ mod tests {
         assert!(!display_in(None, None));
     }
 
-    /// The tray says an update waiting ("Update to X.Y.Z"), after what
-    /// needs the user's attention.
-    #[test]
-    fn the_tray_says_an_update_waiting() {
-        let (overall, said, installs) = summary(&[account(false)], &[], Some("9.0.0"));
-        assert!(overall == Overall::Idle);
-        assert_eq!((said.as_str(), installs), ("Update to 9.0.0", true));
-        let (_, said, installs) = summary(&[account(false)], &[], None);
-        assert_eq!((said.as_str(), installs), ("Nothing synced yet", false));
-        // Signed out, an update waiting: the summary says the first, and a
-        // click doesn't install.
-        let (overall, said, installs) = summary(&[account(true)], &[], Some("9.0.0"));
-        assert!(overall == Overall::Attention);
-        assert_eq!((said.as_str(), installs), ("Signed out: open Theca", false));
-        // A folder stopped, an update waiting: the same.
-        let stopped = crate::state::Pair {
+    fn pair(activity: &str) -> crate::state::Pair {
+        crate::state::Pair {
             id: 1,
             account: 1,
             library: Uuid::nil(),
@@ -1782,14 +1888,75 @@ mod tests {
             position: None,
             position_event: None,
             paused: false,
-            stop: Some(crate::state::Stop::LibraryDeleted),
+            stop: None,
             writable: true,
-            activity: "up to date".into(),
+            activity: activity.into(),
             error: None,
             synced_at: None,
             mode: Mode::Sync,
+        }
+    }
+
+    /// While a round transfers, the tray says what is left of it, and of every
+    /// round together; with no numbers (a sync listing, or one not written yet)
+    /// it says only that it syncs.
+    #[test]
+    fn the_tray_says_what_a_running_sync_has_left() {
+        const MIB: u64 = 1024 * 1024;
+        let round = |files, done, bytes, bytes_done| Counts {
+            files,
+            files_done: done,
+            bytes,
+            bytes_done,
+            started_at: 0,
         };
-        let (overall, said, installs) = summary(&[account(false)], &[stopped], Some("9.0.0"));
+        let syncing = [pair("syncing")];
+        let said =
+            |transfers: &[(i64, Counts)]| summary(&[account(false)], &syncing, transfers, None);
+        let (overall, text, _) = said(&[]);
+        assert!(overall == Overall::Syncing);
+        assert_eq!(text, "Syncing…");
+        let (overall, text, _) = said(&[(1, round(3, 1, 30 * MIB, 10 * MIB))]);
+        assert!(overall == Overall::Syncing);
+        assert_eq!(text, "Syncing: 2 files, 20 MiB left");
+        let (_, text, _) = said(&[(1, round(3, 2, 3 * MIB, 2 * MIB))]);
+        assert_eq!(text, "Syncing: 1 file, 1.0 MiB left");
+        // Two libraries: the sum.
+        let (_, text, _) = said(&[
+            (1, round(3, 1, 30 * MIB, 10 * MIB)),
+            (2, round(1, 0, 5 * MIB, 0)),
+        ]);
+        assert_eq!(text, "Syncing: 3 files, 25 MiB left");
+        // Nothing syncing: the numbers a stale row holds are not said.
+        let (_, text, _) = summary(
+            &[account(false)],
+            &[pair("up to date")],
+            &[(1, round(3, 1, 30 * MIB, 10 * MIB))],
+            None,
+        );
+        assert_eq!(text, "Up to date");
+    }
+
+    /// The tray says an update waiting ("Update to X.Y.Z"), after what
+    /// needs the user's attention.
+    #[test]
+    fn the_tray_says_an_update_waiting() {
+        let (overall, said, installs) = summary(&[account(false)], &[], &[], Some("9.0.0"));
+        assert!(overall == Overall::Idle);
+        assert_eq!((said.as_str(), installs), ("Update to 9.0.0", true));
+        let (_, said, installs) = summary(&[account(false)], &[], &[], None);
+        assert_eq!((said.as_str(), installs), ("Nothing synced yet", false));
+        // Signed out, an update waiting: the summary says the first, and a
+        // click doesn't install.
+        let (overall, said, installs) = summary(&[account(true)], &[], &[], Some("9.0.0"));
+        assert!(overall == Overall::Attention);
+        assert_eq!((said.as_str(), installs), ("Signed out: open Theca", false));
+        // A folder stopped, an update waiting: the same.
+        let stopped = crate::state::Pair {
+            stop: Some(crate::state::Stop::LibraryDeleted),
+            ..pair("up to date")
+        };
+        let (overall, said, installs) = summary(&[account(false)], &[stopped], &[], Some("9.0.0"));
         assert!(overall == Overall::Attention);
         assert_eq!(
             (said.as_str(), installs),

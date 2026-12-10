@@ -14,6 +14,7 @@ pub mod local;
 pub mod logs;
 pub mod ops;
 pub mod plan;
+pub mod progress;
 #[cfg(windows)]
 pub mod service;
 pub mod state;
@@ -33,6 +34,22 @@ pub mod exit {
     /// keychain: log in again.
     pub const SIGNED_OUT: u8 = 4;
     pub const ALL: [u8; 4] = [ERROR, USAGE, NOT_SYNCING, SIGNED_OUT];
+}
+
+/// `1.2 MiB`: as the app and the web app show sizes.
+pub fn size(bytes: i64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 || value >= 10.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// Aborts the process at a named point when `THECA_CRASH_AT` names it

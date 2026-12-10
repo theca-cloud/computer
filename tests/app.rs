@@ -503,6 +503,79 @@ async fn a_library_is_added_through_the_dialog() {
     client.close().await.unwrap();
 }
 
+/// While a library uploads, its row says how much is done, with a bar that
+/// has its values, and the sidebar how much is left of everything; once it is
+/// up to date both are gone (theca/computer#5).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_says_what_is_left_while_a_library_syncs() {
+    const MIB: usize = 1024 * 1024;
+    let _one = ONE_APP.lock().await;
+    let (w, wire) = world_cut().await;
+    let (_dir, state_path, account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    theca::ops::add(
+        &state,
+        &account,
+        "Docs",
+        None,
+        false,
+        theca::state::Mode::Sync,
+    )
+    .await
+    .unwrap();
+    let folder = state.pairs().unwrap()[0].path.clone();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("big.bin"), noise(32 * MIB)).unwrap();
+    settle(&folder.join("big.bin"));
+    std::fs::write(folder.join("small.txt"), "hello").unwrap();
+    settle(&folder.join("small.txt"));
+    // Most of it through, then a stall (an upload counts a chunk once the
+    // server confirms it: tests/progress.rs).
+    wire.budget
+        .store(24 * MIB, std::sync::atomic::Ordering::SeqCst);
+    let (_driver, client) = app(&state_path).await;
+
+    let bar = "//li[@data-library='Docs']//*[@role='progressbar']";
+    let values = || async {
+        let bar = client.find(Locator::XPath(bar)).await.ok()?;
+        let now: u64 = bar.attr("aria-valuenow").await.ok()??.parse().ok()?;
+        let max: u64 = bar.attr("aria-valuemax").await.ok()??.parse().ok()?;
+        Some((now, max))
+    };
+    eventually("the bar is partway", || async {
+        values()
+            .await
+            .is_some_and(|(now, max)| 0 < now && now < max)
+    })
+    .await;
+    let (_, max) = values().await.unwrap();
+    assert_eq!(max, (32 * MIB + 5) as u64);
+    // The row's words and the sidebar's.
+    shown(&client, "of 2 files").await;
+    client
+        .find(Locator::XPath(
+            "//*[@role='status'][contains(@title, 'Syncing: ') and contains(@title, ' left')]",
+        ))
+        .await
+        .expect("the sidebar says what is left");
+
+    wire.budget
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    shown(&client, "Up to date").await;
+    eventually("the bar is gone", || async { values().await.is_none() }).await;
+    // And the sidebar's total with it.
+    eventually("the sidebar's total is gone", || async {
+        client
+            .find(Locator::XPath(
+                "//*[@role='status'][contains(@title, 'Syncing: ')]",
+            ))
+            .await
+            .is_err()
+    })
+    .await;
+    client.close().await.unwrap();
+}
+
 /// A library the server offers shows as a banner above the rows, whose button
 /// opens the same dialog with it.
 #[tokio::test(flavor = "multi_thread")]
@@ -701,20 +774,7 @@ async fn a_background_app_says_when_a_daemon_holds_its_state() {
     let state = dir.path().join("state.sqlite");
     // What holds a state while `theca run` runs: its lock.
     let _held = theca::lock(&state).unwrap();
-    let seen = dir.path().join("notifications");
-    let mut monitor = Command::new("dbus-monitor")
-        .args([
-            "--session",
-            "interface='org.freedesktop.Notifications',member='Notify'",
-        ])
-        .stdout(std::fs::File::create(&seen).unwrap())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("dbus-monitor (the CI image has it)");
-    // It prints once it is a monitor: nothing sent before is missed.
-    wait_until("the monitor is listening", || {
-        std::fs::read_to_string(&seen).is_ok_and(|s| !s.is_empty())
-    });
+    let notifications = Notifications::start(dir.path());
     let run = |args: &[&str]| {
         let mut app = Command::new(env!("CARGO_BIN_EXE_theca"))
             .arg("--state")
@@ -736,18 +796,12 @@ async fn a_background_app_says_when_a_daemon_holds_its_state() {
         std::io::Read::read_to_string(&mut app.stderr.take().unwrap(), &mut said).unwrap();
         (status, said)
     };
-    let notifications = || {
-        std::fs::read_to_string(&seen)
-            .unwrap()
-            .matches("member=Notify")
-            .count()
-    };
 
     let (status, said) = run(&["--background"]);
     assert!(!status.success(), "the app started on a held state");
     assert!(said.contains("already running"), "{said}");
-    wait_until("the notification", || notifications() == 1);
-    let text = std::fs::read_to_string(&seen).unwrap();
+    wait_until("the notification", || notifications.count() == 1);
+    let text = notifications.text();
     assert!(text.contains("already syncing this state"), "{text}");
 
     // By hand: the line on the error output, and no notification.
@@ -755,9 +809,186 @@ async fn a_background_app_says_when_a_daemon_holds_its_state() {
     assert!(!status.success());
     assert!(said.contains("already running"), "{said}");
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(notifications(), 1, "a second notification");
-    let _ = monitor.kill();
-    let _ = monitor.wait();
+    assert_eq!(notifications.count(), 1, "a second notification");
+}
+
+/// The session bus's notifications since it started, read with
+/// `dbus-monitor` (which sees a call even where no notification daemon
+/// answers it, as here).
+struct Notifications {
+    monitor: Child,
+    seen: std::path::PathBuf,
+}
+
+impl Notifications {
+    /// Listening, its output kept in `dir`.
+    fn start(dir: &std::path::Path) -> Self {
+        let seen = dir.join("notifications");
+        let monitor = Command::new("dbus-monitor")
+            .args([
+                "--session",
+                "interface='org.freedesktop.Notifications',member='Notify'",
+            ])
+            .stdout(std::fs::File::create(&seen).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-monitor (the CI image has it)");
+        // It prints once it is a monitor: nothing sent before is missed.
+        wait_until("the monitor is listening", || {
+            std::fs::read_to_string(&seen).is_ok_and(|s| !s.is_empty())
+        });
+        Self { monitor, seen }
+    }
+
+    /// Everything the monitor printed: each call, with its title and text.
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.seen).unwrap_or_default()
+    }
+
+    /// How many notifications were sent.
+    fn count(&self) -> usize {
+        self.text().matches("member=Notify").count()
+    }
+}
+
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        let _ = self.monitor.kill();
+        let _ = self.monitor.wait();
+    }
+}
+
+/// A library of two files uploading while the proxy holds it part way past a
+/// minute, then let through: what the app said by the time it is up to date,
+/// and a moment after. With the notifications `on` or off; over a minute.
+async fn a_minute_long_sync(on: bool) -> (tempfile::TempDir, Notifications) {
+    const MIB: usize = 1024 * 1024;
+    let _one = ONE_APP.lock().await;
+    let (w, wire) = world_cut().await;
+    let (dir, state_path, account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    theca::ops::add(
+        &state,
+        &account,
+        "Docs",
+        None,
+        false,
+        theca::state::Mode::Sync,
+    )
+    .await
+    .unwrap();
+    state.set_notifications(on).unwrap();
+    let folder = state.pairs().unwrap()[0].path.clone();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("big.bin"), noise(32 * MIB)).unwrap();
+    settle(&folder.join("big.bin"));
+    std::fs::write(folder.join("small.txt"), "hello").unwrap();
+    settle(&folder.join("small.txt"));
+    wire.budget
+        .store(24 * MIB, std::sync::atomic::Ordering::SeqCst);
+    let notifications = Notifications::start(dir.path());
+    let (_driver, client) = app(&state_path).await;
+
+    // Held part way, past the minute.
+    let running = || state.progress().unwrap().into_iter().next().map(|(_, c)| c);
+    eventually("the upload is partway", || async {
+        running().is_some_and(|c| 0 < c.bytes_done && c.bytes_done < c.bytes)
+    })
+    .await;
+    let long = running().unwrap().started_at + theca::progress::LONG + 1_500;
+    while chrono::Utc::now().timestamp_millis() < long {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(notifications.count(), 0, "told before it was over");
+
+    wire.budget
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    shown(&client, "Up to date").await;
+    // A moment for what is coming, and for a second one.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    client.close().await.unwrap();
+    (dir, notifications)
+}
+
+/// A sync that ran for a minute or more and ended up to date says so in one
+/// notification, with what it synced (theca/computer#5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_sync_says_when_it_is_up_to_date() {
+    let (_dir, notifications) = a_minute_long_sync(true).await;
+    assert_eq!(notifications.count(), 1, "{}", notifications.text());
+    let text = notifications.text();
+    assert!(
+        text.contains("Docs is up to date: 2 files, 32 MiB synced"),
+        "{text}"
+    );
+}
+
+/// The same sync, with the notifications turned off, says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_sync_is_not_said_with_the_notifications_off() {
+    let (_dir, notifications) = a_minute_long_sync(false).await;
+    assert_eq!(notifications.count(), 0, "{}", notifications.text());
+}
+
+/// With the notifications turned off a new library is listed and not said,
+/// and a pair that stops is still said (theca/computer#5).
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_off_notifications_still_say_a_stop() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (dir, state_path, account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    theca::ops::add(
+        &state,
+        &account,
+        "Docs",
+        None,
+        false,
+        theca::state::Mode::Sync,
+    )
+    .await
+    .unwrap();
+    // After the add, which saves the account as it was given.
+    state
+        .set_new_libraries(account.id, theca::state::NewLibraries::Notify)
+        .unwrap();
+    // Its folder is there: a pair without one stops at the start, and says so.
+    std::fs::create_dir_all(&state.pairs().unwrap()[0].path).unwrap();
+    w.admin
+        .create_library(w.organization, "Photos")
+        .await
+        .unwrap();
+    let notifications = Notifications::start(dir.path());
+    let (_driver, client) = app(&state_path).await;
+
+    // On: a new library is said.
+    eventually("the new library said", || async {
+        notifications.count() == 1
+    })
+    .await;
+    assert!(
+        notifications.text().contains("A new library: Photos"),
+        "{}",
+        notifications.text()
+    );
+    // Off: the next one is listed (the banner has it) and not said.
+    state.set_notifications(false).unwrap();
+    w.admin
+        .create_library(w.organization, "Videos")
+        .await
+        .unwrap();
+    shown(&client, "Videos").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(notifications.count(), 1, "{}", notifications.text());
+    // Still off: a pair that stops is said.
+    w.admin.delete_library(w.library.id, false).await.unwrap();
+    eventually("the stop said", || async { notifications.count() == 2 }).await;
+    assert!(
+        notifications.text().contains("Docs stopped syncing"),
+        "{}",
+        notifications.text()
+    );
+    client.close().await.unwrap();
 }
 
 /// The app on `state`, with `home` for its home (where Linux's autostart

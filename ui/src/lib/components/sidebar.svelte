@@ -11,9 +11,20 @@
 	import UserIcon from '@lucide/svelte/icons/user';
 	import type { Component } from 'svelte';
 	import { app, attempt, go, nav, type Page } from '#lib/app.svelte.js';
+	import { formatSize } from '#lib/format.js';
 	import { m } from '#lib/paraglide/messages.js';
+	import { transfer } from '#lib/status.js';
 
 	const pairs = $derived(app.status?.pairs ?? []);
+	/** What every running round has left to transfer, together: none while none transfers. */
+	const left = $derived.by(() => {
+		const rounds = pairs.map(transfer).filter((t) => t !== null);
+		if (!rounds.length) return null;
+		return {
+			files: rounds.reduce((sum, t) => sum + t.files - t.files_done, 0),
+			bytes: rounds.reduce((sum, t) => sum + t.bytes - t.bytes_done, 0)
+		};
+	});
 	const errors = $derived((app.status?.notices ?? []).filter((n) => n.level === 'error').length);
 	const allPaused = $derived(pairs.length > 0 && pairs.every((p) => p.paused));
 
@@ -25,7 +36,12 @@
 			return { text: m.overall_attention(), dot: 'bg-destructive' };
 		if (allPaused) return { text: m.overall_paused(), dot: 'bg-muted-foreground' };
 		if (pairs.some((p) => ['syncing', 'listing the library', 'waiting'].includes(p.activity)))
-			return { text: m.overall_syncing(), dot: 'bg-blue-500' };
+			return {
+				text: left
+					? m.overall_syncing_left({ files: left.files, size: formatSize(left.bytes) })
+					: m.overall_syncing(),
+				dot: 'bg-blue-500'
+			};
 		return { text: m.overall_up_to_date(), dot: 'bg-primary' };
 	});
 

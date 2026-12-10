@@ -31,6 +31,23 @@
 	"stopped": "Stopped: {reason}",
 	"activity_waiting": "Waiting",
 	"activity_syncing": "Syncing",
+	"activity_syncing_progress": [
+		{
+			"declarations": [
+				"input files",
+				"input done",
+				"input doneSize",
+				"input size",
+				"local filesPlural = files: plural"
+			],
+			"selectors": ["filesPlural"],
+			"match": {
+				"filesPlural=one": "Syncing {done} of {files} file, {doneSize} of {size}",
+				"filesPlural=*": "Syncing {done} of {files} files, {doneSize} of {size}"
+			}
+		}
+	],
+	"progress_label": "Sync progress of {library}",
 	"activity_listing": "Listing the library",
 	"activity_up_to_date": "Up to date",
 	"activity_offline": "Offline",
@@ -158,6 +175,8 @@
 	"updates_install": "Install and restart",
 	"updates_latest": "This is the latest version.",
 	"autostart": "Start Theca when you log in",
+	"notifications": "Tell me when a long sync finishes and when a new library appears",
+	"notifications_hint": "A folder that stops syncing, and an update waiting, are always notified.",
 	"quit": "Quit Theca",
 	"nav_libraries": "Libraries",
 	"nav_activity": "Activity",
@@ -166,6 +185,16 @@
 	"nav_label": "Sections",
 	"overall_up_to_date": "All up to date",
 	"overall_syncing": "Syncing",
+	"overall_syncing_left": [
+		{
+			"declarations": ["input files", "input size", "local filesPlural = files: plural"],
+			"selectors": ["filesPlural"],
+			"match": {
+				"filesPlural=one": "Syncing: {files} file, {size} left",
+				"filesPlural=*": "Syncing: {files} files, {size} left"
+			}
+		}
+	],
 	"overall_attention": "Needs your attention",
 	"overall_paused": "Paused",
 	"overall_none": "Nothing synced yet",

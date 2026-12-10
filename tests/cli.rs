@@ -185,6 +185,48 @@ async fn status_says_what_syncs() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("theca login"));
 }
 
+/// While a transfer runs, `status` says how much of it is left, from the row
+/// the engine writes (the CLI can't ask a running engine); once the sync is
+/// up to date it says no such thing (theca/computer#5).
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_what_is_left_while_a_transfer_runs() {
+    const MIB: usize = 1024 * 1024;
+    let (w, wire) = world_cut().await;
+    let mut a = w.device("a").await;
+    w.converge(&[&a]).await;
+    a.stop().await;
+    std::fs::write(a.path("big.bin"), noise(32 * MIB)).unwrap();
+    settle(&a.path("big.bin"));
+    a.write("small.txt", "hello");
+    // Most of it through, then a stall (an upload counts a chunk once the
+    // server confirms it: tests/progress.rs).
+    wire.budget
+        .store(24 * MIB, std::sync::atomic::Ordering::SeqCst);
+    a.restart();
+    let said = || {
+        let out = theca(&a.state_path, &["status"]);
+        assert_eq!(code(&out), 0);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    eventually("status says what is left", || async {
+        a.progress().is_some_and(|c| c.bytes_done > 0) && said().contains(" files left (")
+    })
+    .await;
+    let out = said();
+    let line = out.lines().find(|l| l.contains(" files left (")).unwrap();
+    assert!(line.contains("syncing, "), "{line}");
+    assert!(line.contains(" of 2 files left ("), "{line}");
+    assert!(line.ends_with(" of 32 MiB)"), "{line}");
+
+    wire.budget
+        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    w.converge(&[&a]).await;
+    eventually("the sync is over", || async { a.progress().is_none() }).await;
+    let out = said();
+    assert!(!out.contains(" left ("), "{out}");
+    assert!(out.contains("up to date"), "{out}");
+}
+
 /// `status` lists its notices under a heading that says how to dismiss them,
 /// each with its number; `dismiss` takes one away, or all, and refuses a
 /// number there isn't (theca/computer#119).

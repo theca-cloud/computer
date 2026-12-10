@@ -1018,6 +1018,19 @@ where
     }
 }
 
+/// Bytes nobody can compress: every chunk of them is uploaded and fetched.
+pub fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 56) as u8
+        })
+        .collect()
+}
+
 /// What a task that panicked said.
 pub fn panic_message(panicked: tokio::task::JoinError) -> String {
     let panic = panicked.into_panic();
@@ -1198,6 +1211,13 @@ impl Device {
 
     pub fn pair(&self) -> Pair {
         self.state().pairs().unwrap().remove(0)
+    }
+
+    /// Its round's transfers now, if it has one (the state's `progress` row).
+    pub fn progress(&self) -> Option<theca::progress::Counts> {
+        let rows = self.state().progress().unwrap();
+        assert!(rows.len() <= 1, "one pair: {rows:?}");
+        rows.into_iter().next().map(|(_, counts)| counts)
     }
 
     /// The libraries its engine offers (not synced), by ID.

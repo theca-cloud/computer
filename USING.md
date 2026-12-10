@@ -102,6 +102,10 @@ The same step asks what libraries added to the account later do, changeable in t
 
 A library you removed is never added again by itself.
 
+## What is left to sync
+
+While a library transfers files, the window shows how many of its files and bytes are done and a bar, the sidebar and the tray what is left of every library together, and `theca status` the same on the library's line (`syncing, 1084 of 1204 files left (2.1 GiB of 3.2 GiB)`). A sync that ran for a minute or more and ended up to date is said by one notification, and so is a library new to an account: **Settings, Notifications** turns these two off. A folder that stops syncing, and an update waiting, are always notified.
+
 ## Ignore files
 
 A file named `.thecaignore` keeps what it names from being uploaded, in its folder and every folder below it. Its patterns are `.gitignore`'s, with git's rules:

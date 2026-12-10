@@ -32,8 +32,18 @@ export type Pair = {
 	activity: string;
 	error: string | null;
 	synced_at: string | null;
+	/** What its running round has left to transfer: none while it doesn't. */
+	progress: Progress | null;
 	/** A drive's: none for a sync pair. */
 	drive: Drive | null;
+};
+
+/** A round's transfers: the files and bytes planned, and the ones done. */
+export type Progress = {
+	files: number;
+	bytes: number;
+	files_done: number;
+	bytes_done: number;
 };
 
 /** A drive's numbers, as its OS can tell them (Linux, Windows: all; macOS: kept). */
@@ -69,6 +79,8 @@ export type Status = {
 	error_reports: 'on' | 'off' | null;
 	/** The id the error reports carry, while they are on. */
 	error_id: string | null;
+	/** A sync finished and a new library are said by OS notification. */
+	notifications: boolean;
 };
 
 /** A library the account sees and doesn't sync (an `offered` update). */
@@ -86,6 +98,7 @@ export type Library = {
 
 type Update =
 	| { kind: 'activity'; pair: number; activity: string }
+	| { kind: 'progress'; pair: number; progress: Progress | null }
 	| { kind: 'pairs' | 'accounts' | 'notices' | 'lagged' }
 	| { kind: 'offered'; account: number; libraries: Offer[] }
 	| { kind: 'new_library'; account: number; name: string };
@@ -141,6 +154,10 @@ export function follow(): () => void {
 			}
 			// Its last synced time changed with it.
 			if (payload.activity === 'up to date') void attempt(reload);
+		} else if (payload.kind === 'progress') {
+			// Said up to four times a second: it patches the pair, never reloads.
+			const pair = app.status?.pairs.find((p) => p.id === payload.pair);
+			if (pair) pair.progress = payload.progress;
 		} else if (payload.kind === 'offered') {
 			app.offered[payload.account] = payload.libraries;
 		} else if (payload.kind === 'new_library') {

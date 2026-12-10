@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use theca::engine::{self, Handle, plural};
 use theca::keychain::KeychainError;
+use theca::size;
 use theca::state::{self, State};
 #[cfg(feature = "self-update")]
 use theca::update;
@@ -1226,6 +1227,9 @@ fn pause(state: &State, pair: Option<String>, paused: bool) -> Result<()> {
 fn status(state: &State) -> Result<()> {
     let accounts = state.accounts()?;
     let pairs = state.pairs()?;
+    // The rounds that transfer now, as their engine writes them: a CLI can't
+    // ask a running engine.
+    let transfers = state.progress()?;
     if accounts.is_empty() {
         println!("No account: theca login <instance>");
         return Ok(());
@@ -1244,6 +1248,8 @@ fn status(state: &State) -> Result<()> {
                 format!("stopped: {}", stop.reason())
             } else if let Some(e) = &p.error {
                 format!("error: {e}")
+            } else if let Some((_, c)) = transfers.iter().find(|(pair, _)| *pair == p.id) {
+                left(c)
             } else {
                 p.activity.clone()
             };
@@ -1336,7 +1342,20 @@ fn status(state: &State) -> Result<()> {
     Ok(())
 }
 
-/// `1.2 MiB`: as the app and the web app show sizes.
+/// What a running round has left to transfer, said as `status` says it:
+/// `syncing, 1084 of 1204 files left (2.1 GiB of 3.2 GiB)`.
+fn left(c: &theca::progress::Counts) -> String {
+    let bytes = |n: u64| size(i64::try_from(n).unwrap_or(i64::MAX));
+    format!(
+        "syncing, {} of {} {} left ({} of {})",
+        c.files_left(),
+        c.files,
+        if c.files == 1 { "file" } else { "files" },
+        bytes(c.bytes_left()),
+        bytes(c.bytes),
+    )
+}
+
 /// What libraries new to an account do, said.
 fn new_libraries_said(new: state::NewLibraries, limit: i64) -> String {
     use state::NewLibraries::*;
@@ -1426,21 +1445,6 @@ fn limit_size(bytes: u64) -> String {
         format!("{} MB", bytes / MB)
     } else {
         size(bytes as i64)
-    }
-}
-
-fn size(bytes: i64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 || value >= 10.0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
