@@ -76,12 +76,12 @@
 	</div>
 	{#if kept !== null}
 		<div class="grid gap-1">
-			<h4 class="text-xs font-medium">{m.drive_kept_title()}</h4>
+			<h3 class="text-xs font-medium">{m.drive_kept_title()}</h3>
 			{#if kept.length}
 				<ul class="grid gap-1">
 					{#each kept as rel (rel)}
 						<li class="flex items-center justify-between gap-2">
-							<span class="min-w-0 truncate font-mono text-xs" title={rel}>{rel}</span>
+							<span class="min-w-0 font-mono text-xs break-all">{rel}</span>
 							<Button
 								size="xs"
 								variant="ghost"

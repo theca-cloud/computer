@@ -19,7 +19,7 @@
 </script>
 
 <div id="statistics-settings" class="grid gap-2">
-	<h3 class="font-medium">{m.statistics_settings()}</h3>
+	<h2 class="font-medium">{m.statistics_settings()}</h2>
 	<div class="flex items-center gap-2">
 		<Switch id="statistics" checked={on} onCheckedChange={set} />
 		<Label for="statistics">{m.statistics_switch()}</Label>

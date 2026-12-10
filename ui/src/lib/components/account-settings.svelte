@@ -31,11 +31,11 @@
 </script>
 
 <div class="grid gap-3">
-	<h3 class="truncate font-medium">{account.email} · {account.instance}</h3>
+	<h2 class="truncate font-medium">{account.email} · {account.instance}</h2>
 	<div class="grid gap-1.5">
 		<span class="text-sm">{m.default_folder()}</span>
 		<div class="flex items-center gap-2">
-			<p class="min-w-0 flex-1 truncate text-muted-foreground" title={account.default_folder}>
+			<p class="min-w-0 flex-1 break-all text-muted-foreground">
 				{account.default_folder}
 			</p>
 			<Button

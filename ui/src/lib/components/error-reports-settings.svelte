@@ -18,7 +18,7 @@
 </script>
 
 <div id="error-reports-settings" class="grid gap-2">
-	<h3 class="font-medium">{m.error_reports_settings()}</h3>
+	<h2 class="font-medium">{m.error_reports_settings()}</h2>
 	<div class="flex items-center gap-2">
 		<Switch id="error-reports" checked={on} onCheckedChange={set} />
 		<Label for="error-reports">{m.error_reports_switch()}</Label>

@@ -58,7 +58,7 @@
 </script>
 
 <div id="updates-settings" class="grid gap-2">
-	<h3 class="font-medium">{m.updates()}</h3>
+	<h2 class="font-medium">{m.updates()}</h2>
 	<p class="text-sm">{m.updates_version({ version: updates?.version ?? '' })}</p>
 	{#if updates?.self_update}
 		<div class="flex flex-wrap items-center gap-2">

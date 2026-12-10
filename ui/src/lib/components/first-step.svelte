@@ -119,7 +119,7 @@
 		<div class="grid gap-1.5">
 			<span class="text-sm">{m.first_parent()}</span>
 			<div class="flex items-center gap-2">
-				<p class="min-w-0 flex-1 truncate text-muted-foreground" title={parent}>{parent}</p>
+				<p class="min-w-0 flex-1 break-all text-muted-foreground">{parent}</p>
 				<Button size="sm" variant="outline" onclick={pickParent}>{m.change()}</Button>
 			</div>
 		</div>
@@ -134,7 +134,7 @@
 					{@const choice = choices[l.id] ?? 'nothing'}
 					<li class="grid gap-1">
 						<div class="flex flex-wrap items-center justify-between gap-2">
-							<span class="min-w-0 truncate font-medium">
+							<span class="min-w-0 font-medium break-words">
 								{l.name}
 								{#if l.size !== null}
 									<span class="font-normal text-muted-foreground"> · {formatSize(l.size)}</span>
@@ -143,16 +143,14 @@
 							<div class="flex gap-3" role="radiogroup" aria-label={l.name}>
 								{#each options as o (o.value)}
 									{@const off = o.value === 'drive' && unavailable !== null}
-									<label
-										class="flex items-center gap-1 text-xs"
-										title={off ? (unavailable ?? '') : ''}
-									>
+									<label class="flex items-center gap-1 text-xs">
 										<input
 											type="radio"
 											id="choice-{l.id}-{o.value}"
 											name="choice-{l.id}"
 											value={o.value}
 											disabled={off}
+											aria-describedby={off ? 'drive-unavailable' : undefined}
 											checked={choice === o.value}
 											onchange={() => (choices[l.id] = o.value)}
 										/>
@@ -163,7 +161,7 @@
 						</div>
 						{#if choice === 'sync'}
 							<div class="flex items-center gap-2">
-								<p class="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={pathOf(l)}>
+								<p class="min-w-0 flex-1 text-xs break-all text-muted-foreground">
 									{pathOf(l)}
 								</p>
 								<Button size="sm" variant="ghost" onclick={() => pickFolder(l)}>
@@ -175,12 +173,19 @@
 				{/each}
 			</ul>
 		{/if}
+		{#if unavailable !== null}
+			<!-- Why a drive can't be chosen here: shown, and what the disabled choices are described by. -->
+			<p id="drive-unavailable" class="text-xs text-muted-foreground">
+				{m.kind_drive()}: {unavailable}
+			</p>
+		{/if}
 
 		<div class="grid gap-1.5">
 			<Label for="new-libraries">{m.first_new()}</Label>
 			<div class="flex flex-wrap items-center gap-2">
 				<select
 					id="new-libraries"
+					aria-describedby={unavailable !== null ? 'drive-unavailable' : undefined}
 					class="h-8 rounded-md border bg-background px-2 text-sm"
 					bind:value={newLibraries}
 				>

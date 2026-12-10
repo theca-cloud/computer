@@ -39,12 +39,18 @@
 				>
 					<p>{notice.message}</p>
 					{#if notice.path}
-						<p class="truncate font-mono text-xs" title={notice.path}>
+						<p class="font-mono text-xs break-all">
 							{library ? `${library}: ` : ''}{notice.path}
 						</p>
 					{/if}
 					<div class="flex flex-wrap items-center justify-between gap-2">
-						<time class="text-xs text-muted-foreground" datetime={notice.at}>
+						<time
+							class={[
+								'text-xs',
+								notice.level === 'error' ? 'text-foreground/70' : 'text-muted-foreground'
+							]}
+							datetime={notice.at}
+						>
 							{formatDate(notice.at)}
 						</time>
 						<div class="flex gap-1">

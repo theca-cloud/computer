@@ -446,7 +446,7 @@ async fn a_drive_s_details_open_beside_its_row() {
     client
         .wait()
         .at_most(Duration::from_secs(30))
-        .for_element(Locator::XPath("//button[@aria-label='More about Docs']"))
+        .for_element(Locator::XPath("//li[@data-library='Docs']//button[1]"))
         .await
         .unwrap()
         .click()
@@ -656,14 +656,27 @@ async fn a_narrow_window_keeps_the_sidebar_to_icons() {
     let (_dir, state_path, _account) = w.logged_in("app").await;
     let (_driver, client) = app(&state_path).await;
     client.set_window_size(520, 640).await.unwrap();
-    let label = client
+    client
         .wait()
         .at_most(Duration::from_secs(30))
-        .for_element(Locator::Css("#nav-libraries span.hidden"))
+        .for_element(Locator::Css("#nav-libraries span.flex-1"))
         .await
         .unwrap();
-    eventually("the name hidden", || async {
-        !label.is_displayed().await.unwrap()
+    // The label's width, from the page (WebDriver refuses a rectangle for a clipped element).
+    let width = || async {
+        client
+            .execute(
+                "return document.querySelector('#nav-libraries span.flex-1').getBoundingClientRect().width",
+                vec![],
+            )
+            .await
+            .unwrap()
+            .as_f64()
+            .unwrap()
+    };
+    // Out of sight but still in the page for a screen reader (`sr-only`: one pixel wide).
+    eventually("the name hidden to the eye", || async {
+        width().await <= 1.0
     })
     .await;
     go(&client, "settings").await;
@@ -675,10 +688,7 @@ async fn a_narrow_window_keeps_the_sidebar_to_icons() {
         .unwrap();
     // Wide again: the names are back.
     client.set_window_size(900, 640).await.unwrap();
-    eventually("the name back", || async {
-        label.is_displayed().await.unwrap()
-    })
-    .await;
+    eventually("the name back", || async { width().await > 1.0 }).await;
     client.close().await.unwrap();
 }
 
@@ -1842,4 +1852,516 @@ async fn the_window_reports_at_its_start_while_the_statistics_are_on() {
     assert!(reported, "the window never reported");
     client.close().await.unwrap();
     collector.stop().await;
+}
+
+/// axe-core's source, from the `ui/` dev dependency (read when a test asks: the GUI build needs no
+/// `node_modules`).
+fn axe_source() -> &'static str {
+    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ui/node_modules/axe-core/axe.min.js"
+        ))
+        .expect("ui/node_modules/axe-core (npm --prefix ui ci)")
+    })
+}
+
+/// Runs axe-core in the window as it is, with WCAG 2.2 AA and its best practices: any violation
+/// fails. axe is injected through WebDriver, which runs outside the page's CSP.
+async fn accessible(client: &Client, what: &str) {
+    // A dialog or a sheet still opening is half transparent: its colours are measured when it stops.
+    client
+        .execute_async(
+            "const done = arguments[arguments.length - 1];
+             Promise.all(document.getAnimations().map((a) => a.finished)).then(() => done(), () => done());",
+            vec![],
+        )
+        .await
+        .unwrap();
+    let loaded = client
+        .execute("return typeof window.axe === 'function'", vec![])
+        .await
+        .unwrap();
+    if loaded != serde_json::json!(true) {
+        client.execute(axe_source(), vec![]).await.unwrap();
+    }
+    let found = client
+        .execute_async(
+            "const done = arguments[arguments.length - 1];
+             window.axe.run(document, { runOnly: { type: 'tag', values: [
+                 'wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] } })
+               .then((r) => done(r.violations.map((v) =>
+                   v.id + ' (' + v.impact + '): ' + v.help + '\\n' + v.nodes.map((n) =>
+                       '    ' + n.target.join(' ') + '\\n      ' +
+                       (n.failureSummary || '').split('\\n').join('\\n      ')).join('\\n'))))
+               .catch((e) => done(['axe failed: ' + e]));",
+            vec![],
+        )
+        .await
+        .unwrap();
+    let violations: Vec<String> = serde_json::from_value(found).unwrap();
+    assert!(
+        violations.is_empty(),
+        "{what}: axe violations\n{}",
+        violations.join("\n")
+    );
+}
+
+/// The Escape key, to whatever has the focus.
+async fn escape(client: &Client) {
+    client
+        .active_element()
+        .await
+        .unwrap()
+        .send_keys("\u{E00C}")
+        .await
+        .unwrap();
+}
+
+/// Every screen and dialog of the window passes axe (theca/computer#164): the sign-in, the code
+/// shown while the browser flow waits, the first step, the libraries (with the consent card, a
+/// library's details, the add dialog, the confirmation), the activity with an error, the accounts,
+/// the settings, and the narrow window. `dark`: the system's dark mode (the page follows it).
+async fn the_window_is_accessible(dark: bool) {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    w.upload(&w.library, "hello.txt", b"hello").await;
+    let dir = tempfile::tempdir().unwrap();
+    // A long folder: its path is wider than the window, so that a row can't show it on one line.
+    let folder = dir
+        .path()
+        .join(format!("{}theca", "a-long-folder-name-".repeat(9)));
+    let state = dir.path().join("state.sqlite");
+    let state_arg = state.to_string_lossy().into_owned();
+    // GTK's theme is what WebKitGTK reads for `prefers-color-scheme`.
+    let theme = std::path::Path::new("Adwaita:dark");
+    let env: &[(&str, &std::path::Path)] = if dark { &[("GTK_THEME", theme)] } else { &[] };
+    let (_driver, client) = app_from(
+        std::path::Path::new(env!("CARGO_BIN_EXE_theca")),
+        &["--state", &state_arg],
+        env,
+    )
+    .await;
+    let is_dark = client
+        .execute(
+            "return matchMedia('(prefers-color-scheme: dark)').matches",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        is_dark,
+        serde_json::json!(dark),
+        "the window's colour scheme"
+    );
+
+    // The welcome form, then the code shown while the browser's approval is waited for.
+    shown(&client, "Welcome to Theca").await;
+    accessible(&client, "the welcome screen").await;
+    client
+        .find(Locator::Id("instance"))
+        .await
+        .unwrap()
+        .send_keys(&w.server.url)
+        .await
+        .unwrap();
+    let field = client.find(Locator::Id("folder")).await.unwrap();
+    field.clear().await.unwrap();
+    field.send_keys(&folder.to_string_lossy()).await.unwrap();
+    clicked(&client, "//button[normalize-space()='Sign in']").await;
+    shown(&client, "Waiting for the approval").await;
+    accessible(&client, "the code shown while the browser flow waits").await;
+    approve(&w).await;
+
+    // The first step, then the libraries.
+    shown(&client, "Choose your libraries").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Id(&format!("choice-{}-sync", w.library.id)))
+        .await
+        .unwrap();
+    accessible(&client, "the first step").await;
+    // Where this computer can't hold a drive, the reason is text on the page, and what describes
+    // the disabled choice (it was a tooltip, out of a keyboard's reach).
+    if let Some(why) = theca::drive::unavailable() {
+        let note = client.find(Locator::Id("drive-unavailable")).await.unwrap();
+        assert!(note.text().await.unwrap().contains(&why.to_string()));
+        let drive = client
+            .find(Locator::Id(&format!("choice-{}-drive", w.library.id)))
+            .await
+            .unwrap();
+        assert_eq!(
+            drive.attr("aria-describedby").await.unwrap().as_deref(),
+            Some("drive-unavailable")
+        );
+    } else {
+        // Where a drive can be held there is nothing to explain: no note, no description. (A run
+        // that took the other branch is the one checking the reason itself.)
+        assert!(client.find(Locator::Id("drive-unavailable")).await.is_err());
+        let drive = client
+            .find(Locator::Id(&format!("choice-{}-drive", w.library.id)))
+            .await
+            .unwrap();
+        assert_eq!(drive.attr("aria-describedby").await.unwrap(), None);
+    }
+    client
+        .find(Locator::Id(&format!("choice-{}-sync", w.library.id)))
+        .await
+        .unwrap()
+        .click()
+        .await
+        .unwrap();
+    clicked(&client, "//button[normalize-space()='Add']").await;
+    shown(&client, "Up to date").await;
+    // Signed in by the window: no answer to the statistics yet, so its card is above the page.
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Id("statistics-card"))
+        .await
+        .unwrap();
+    accessible(&client, "the libraries, with the consent card").await;
+    // The row's path is shown whole: it wraps, where it was cut off and a hover showed the rest.
+    let path = folder.join("Docs").to_string_lossy().into_owned();
+    let whole = client
+        .execute(
+            "const [path] = arguments;
+             const el = [...document.querySelectorAll(\"li[data-library='Docs'] span\")]
+               .find((s) => s.textContent.trim() === path);
+             return !!el && el.scrollWidth <= el.clientWidth
+               && getComputedStyle(el).textOverflow !== 'ellipsis';",
+            vec![serde_json::json!(path)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        whole,
+        serde_json::json!(true),
+        "the library's path is shown whole"
+    );
+
+    // A library's details sheet, the add dialog, and the confirmation of a removal.
+    clicked(&client, "//li[@data-library='Docs']//button[1]").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Css("[data-slot='sheet-content']"))
+        .await
+        .unwrap();
+    accessible(&client, "a library's details").await;
+    escape(&client).await;
+    eventually("the sheet closed", || async {
+        client
+            .find(Locator::Css("[data-slot='sheet-content']"))
+            .await
+            .is_err()
+    })
+    .await;
+    clicked(&client, "//button[normalize-space()='Add a library…']").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Css("[role='dialog']"))
+        .await
+        .unwrap();
+    accessible(&client, "the add library dialog").await;
+    escape(&client).await;
+    eventually("the dialog closed", || async {
+        client.find(Locator::Css("[role='dialog']")).await.is_err()
+    })
+    .await;
+    clicked(
+        &client,
+        "//li[@data-library='Docs']//button[contains(@aria-label, '⋯')]",
+    )
+    .await;
+    clicked(&client, "//*[@role='menuitem'][normalize-space()='Remove']").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Css("[role='dialog']"))
+        .await
+        .unwrap();
+    accessible(&client, "the confirmation of a removal").await;
+    escape(&client).await;
+    eventually("the confirmation closed", || async {
+        client.find(Locator::Css("[role='dialog']")).await.is_err()
+    })
+    .await;
+
+    // A name the server refuses: told on the Activity page, with a count on its button.
+    let bad = folder.join("Docs").join("bad:name.txt");
+    std::fs::write(&bad, "x").unwrap();
+    settle(&bad);
+    // The button says how many need attention, in words a reader gets (the count is drawn).
+    eventually("the activity button naming its count", || async {
+        client
+            .find(Locator::Id("nav-activity"))
+            .await
+            .unwrap()
+            .prop("textContent")
+            .await
+            .unwrap()
+            .is_some_and(|text| text.contains("needing attention"))
+    })
+    .await;
+    go(&client, "activity").await;
+    shown(&client, "not synced").await;
+    accessible(&client, "the activity, with an error").await;
+
+    go(&client, "accounts").await;
+    shown(&client, "Add an account").await;
+    accessible(&client, "the accounts").await;
+    go(&client, "settings").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Id("drive-limit"))
+        .await
+        .unwrap();
+    accessible(&client, "the settings").await;
+
+    // The narrowest window: the sidebar shows its icons only.
+    client.set_window_size(520, 640).await.unwrap();
+    accessible(&client, "the settings in the narrow window").await;
+    go(&client, "activity").await;
+    accessible(&client, "the activity in the narrow window").await;
+    go(&client, "libraries").await;
+    accessible(&client, "the libraries in the narrow window").await;
+    client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_is_accessible_in_light() {
+    the_window_is_accessible(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_is_accessible_in_dark() {
+    the_window_is_accessible(true).await;
+}
+
+/// Keys to whatever has the focus, WebDriver's codes: Tab `\u{E004}`, Enter `\u{E007}`, Escape
+/// `\u{E00C}`, Space `\u{20}`.
+async fn press(client: &Client, keys: &str) {
+    client
+        .active_element()
+        .await
+        .unwrap()
+        .send_keys(keys)
+        .await
+        .unwrap();
+}
+
+/// Whether the focused element satisfies a JavaScript condition on `el`.
+async fn focused_is(client: &Client, condition: &str) -> bool {
+    let script = format!("const el = document.activeElement; return !!({condition});");
+    client.execute(&script, vec![]).await.unwrap() == serde_json::json!(true)
+}
+
+/// Tab until the focused element satisfies `condition` (at most 60 presses): how a keyboard user
+/// gets there.
+async fn tab_to(client: &Client, condition: &str) {
+    for _ in 0..60 {
+        press(client, "\u{E004}").await;
+        if focused_is(client, condition).await {
+            return;
+        }
+    }
+    panic!("never reached by Tab: {condition}");
+}
+
+/// The focused element's outline: drawn, at least 2px, and 3:1 against the page (WCAG 1.4.11, which
+/// axe doesn't measure). Colours go through a canvas, which turns any syntax and alpha into the
+/// pixel the eye gets.
+async fn outline_is_readable(client: &Client, what: &str) {
+    let found = client
+        .execute_async(
+            "const done = arguments[arguments.length - 1];
+             (async () => {
+               const el = document.activeElement;
+               await Promise.all(el.getAnimations().map((a) => a.finished));
+               const canvas = document.createElement('canvas');
+               canvas.width = canvas.height = 1;
+               const ctx = canvas.getContext('2d');
+               const paint = (...layers) => {
+                 ctx.clearRect(0, 0, 1, 1);
+                 for (const c of layers) { ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); }
+                 return Array.from(ctx.getImageData(0, 0, 1, 1).data).slice(0, 3);
+               };
+               const light = ([r, g, b]) => {
+                 const [lr, lg, lb] = [r, g, b].map((v) => {
+                   const c = v / 255;
+                   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+                 });
+                 return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+               };
+               const style = getComputedStyle(el);
+               const page = getComputedStyle(document.body).backgroundColor;
+               const a = light(paint(page));
+               const b = light(paint(page, style.outlineColor));
+               return { style: style.outlineStyle, width: parseFloat(style.outlineWidth),
+                        ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
+             })().then(done);",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["style"], "solid", "{what}: an outline ({found})");
+    assert!(
+        found["width"].as_f64().unwrap() >= 2.0,
+        "{what}: 2px ({found})"
+    );
+    assert!(
+        found["ratio"].as_f64().unwrap() >= 3.0,
+        "{what}: 3:1 ({found})"
+    );
+}
+
+/// The sidebar's pages are reached with Tab and opened with Enter, and the one shown says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sidebar_pages_are_reached_by_keyboard() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in("app").await;
+    let (_driver, client) = app(&state_path).await;
+    shown(&client, "Libraries").await;
+    for (page, heading) in [
+        ("activity", "Activity"),
+        ("accounts", "Accounts"),
+        ("settings", "Settings"),
+        ("libraries", "Libraries"),
+    ] {
+        tab_to(&client, &format!("el.id === 'nav-{page}'")).await;
+        // The ring of the focused button is drawn and readable, in the window's colours.
+        outline_is_readable(&client, &format!("the {page} button")).await;
+        press(&client, "\u{E007}").await;
+        eventually("the page's heading", || async {
+            client
+                .execute(
+                    &format!(
+                        "return document.querySelector('h1')?.textContent === '{heading}' \
+                         && document.getElementById('nav-{page}').getAttribute('aria-current') === 'page'"
+                    ),
+                    vec![],
+                )
+                .await
+                .unwrap()
+                == serde_json::json!(true)
+        })
+        .await;
+    }
+    client.close().await.unwrap();
+}
+
+/// A library is added through the dialog with the keyboard alone, and the focus is back on the
+/// button that opened it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_is_added_by_keyboard() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    let folder = state.accounts().unwrap()[0].default_folder.clone();
+    let (_driver, client) = app(&state_path).await;
+    shown(&client, "Add a library…").await;
+    tab_to(
+        &client,
+        "el.tagName === 'BUTTON' && el.textContent.includes('Add a library')",
+    )
+    .await;
+    outline_is_readable(&client, "a button").await;
+    press(&client, "\u{E007}").await;
+    shown(&client, "Libraries of").await;
+    tab_to(&client, "el.getAttribute('aria-label') === 'Sync Docs'").await;
+    press(&client, "\u{E007}").await;
+    eventually("the library added in the default folder", || async {
+        state
+            .pairs()
+            .unwrap()
+            .iter()
+            .any(|p| p.library == w.library.id && p.path == folder.join("Docs"))
+    })
+    .await;
+    eventually(
+        "the dialog closed, the focus back on its button",
+        || async {
+            focused_is(
+                &client,
+                "el.tagName === 'BUTTON' && el.textContent.includes('Add a library')",
+            )
+            .await
+        },
+    )
+    .await;
+    client.close().await.unwrap();
+}
+
+/// A library's details open with Enter and close with Escape, and the focus is back on its row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_librarys_details_open_and_close_by_keyboard() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    theca::ops::add(
+        &state,
+        &account,
+        "Docs",
+        None,
+        false,
+        theca::state::Mode::Sync,
+    )
+    .await
+    .unwrap();
+    let (_driver, client) = app(&state_path).await;
+    let row = "el.tagName === 'BUTTON' && el.getAttribute('aria-haspopup') === 'dialog' \
+               && el.closest('li')?.dataset.library === 'Docs'";
+    shown(&client, "Docs").await;
+    tab_to(&client, row).await;
+    press(&client, "\u{E007}").await;
+    client
+        .wait()
+        .at_most(Duration::from_secs(30))
+        .for_element(Locator::Css("[data-slot='sheet-content']"))
+        .await
+        .unwrap();
+    escape(&client).await;
+    eventually("the sheet closed", || async {
+        client
+            .find(Locator::Css("[data-slot='sheet-content']"))
+            .await
+            .is_err()
+    })
+    .await;
+    eventually("the focus back on the row", || async {
+        focused_is(&client, row).await
+    })
+    .await;
+    client.close().await.unwrap();
+}
+
+/// A setting is changed with Space on its switch, and saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_is_changed_by_keyboard() {
+    let _one = ONE_APP.lock().await;
+    let w = world().await;
+    let (_dir, state_path, _account) = w.logged_in("app").await;
+    let state = theca::state::State::open(&state_path).unwrap();
+    assert_eq!(
+        theca::stats::choice(&state).unwrap(),
+        Some(theca::stats::Choice::Off)
+    );
+    let (_driver, client) = app(&state_path).await;
+    go(&client, "settings").await;
+    tab_to(&client, "el.id === 'statistics'").await;
+    outline_is_readable(&client, "a switch").await;
+    press(&client, " ").await;
+    eventually("the switch turning them on", || async {
+        theca::stats::choice(&state).unwrap() == Some(theca::stats::Choice::On)
+    })
+    .await;
+    client.close().await.unwrap();
 }

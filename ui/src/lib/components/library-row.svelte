@@ -63,8 +63,8 @@
 >
 	<button
 		type="button"
-		class="flex min-w-0 flex-1 items-start gap-3 rounded-lg p-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-		aria-label={m.library_more({ library: pair.library_name })}
+		class="flex min-w-0 flex-1 items-start gap-3 rounded-lg p-1 text-left"
+		aria-haspopup="dialog"
 		onclick={() => (details = true)}
 	>
 		<span
@@ -90,7 +90,7 @@
 				</span>
 				{#if !pair.writable}<Badge variant="outline">{m.read_only()}</Badge>{/if}
 			</span>
-			<span class="truncate text-xs text-muted-foreground" title={pair.path}>{pair.path}</span>
+			<span class="text-xs break-all text-muted-foreground">{pair.path}</span>
 			<span class="flex items-center gap-1.5 text-xs">
 				<span class={['size-1.75 shrink-0 rounded-full', status.dot]}></span>
 				<span class="truncate">{status.text}</span>

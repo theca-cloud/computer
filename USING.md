@@ -192,6 +192,10 @@ theca service off    # stops the service and removes it
 
 **A Mac** needs nothing more than the app at login: there is no service for the CLI.
 
+## Keyboard and screen readers
+
+The app's window works with the keyboard alone: **Tab** and **Shift+Tab** move between its controls, **Enter** and **Space** press them, **Escape** closes a dialog. It works with a screen reader, in the light and the dark theme, and meets WCAG 2.2 AA; every screen is checked with axe (an automated checker) on each change. The tray menu, the notifications and the folder picker belong to your system, which makes them accessible. A problem you meet with either: tell us on [Discord](https://discord.gg/JBTfacSm4G) or open an [issue](https://github.com/theca-cloud/computer/issues).
+
 ## CLI use
 
 ```sh

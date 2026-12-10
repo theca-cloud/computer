@@ -73,22 +73,22 @@
 			id="nav-{item.page}"
 			type="button"
 			class={[
-				'flex items-center gap-2.5 rounded-lg px-2 py-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring',
+				'flex items-center gap-2.5 rounded-lg px-2 py-2 text-left text-sm',
 				active ? 'bg-primary/10 font-medium text-primary' : 'text-foreground/80 hover:bg-muted'
 			]}
-			aria-label={item.label()}
 			aria-current={active ? 'page' : undefined}
 			title={item.label()}
 			onclick={() => go(item.page)}
 		>
 			<Icon class="size-4 shrink-0" aria-hidden="true" />
-			<span class="hidden flex-1 sm:inline">{item.label()}</span>
+			<span class="sr-only flex-1 sm:not-sr-only">{item.label()}</span>
 			{#if item.page === 'activity' && errors}
 				<span
-					class="ml-auto flex min-w-4.5 items-center justify-center rounded-full bg-destructive px-1.5 text-xs text-white"
+					class="ml-auto flex min-w-4.5 items-center justify-center rounded-full bg-destructive px-1.5 text-xs text-background"
 					title={m.notices_errors({ count: errors })}
 				>
-					{errors}
+					<span aria-hidden="true">{errors}</span>
+					<span class="sr-only">{m.notices_errors({ count: errors })}</span>
 				</span>
 			{/if}
 		</button>
@@ -96,13 +96,12 @@
 	<div class="mt-auto grid gap-2 rounded-lg border bg-background p-2">
 		<div class="flex items-center gap-2" role="status" title={overall.text}>
 			<span class={['size-2 shrink-0 rounded-full', overall.dot]}></span>
-			<span class="hidden min-w-0 flex-1 truncate text-xs sm:inline">{overall.text}</span>
+			<span class="sr-only min-w-0 flex-1 truncate text-xs sm:not-sr-only">{overall.text}</span>
 		</div>
 		{#if pairs.length}
 			<button
 				type="button"
 				class="flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-muted"
-				aria-label={allPaused ? m.resume_all() : m.pause_all()}
 				title={allPaused ? m.resume_all() : m.pause_all()}
 				onclick={() => attempt(() => invoke('set_paused', { pair: null, paused: !allPaused }))}
 			>
@@ -111,7 +110,7 @@
 				{:else}
 					<PauseIcon class="size-3.5 shrink-0" aria-hidden="true" />
 				{/if}
-				<span class="hidden sm:inline">{allPaused ? m.resume_all() : m.pause_all()}</span>
+				<span class="sr-only sm:not-sr-only">{allPaused ? m.resume_all() : m.pause_all()}</span>
 			</button>
 		{/if}
 	</div>
