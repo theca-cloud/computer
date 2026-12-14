@@ -68,7 +68,7 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version-file: ui/.nvmrc
-      # Tauri's Linux prerequisites (as in test.yml and ci/Dockerfile), what
+      # Tauri's Linux prerequisites (as in test.yml and pascal/ci-tauri's Dockerfile), what
       # its AppImage bundler runs, and what signs and checks the .rpm files
       # (rpmsign, rpm2cpio) without a Fedora.
       - name: Linux packages

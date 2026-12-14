@@ -341,7 +341,7 @@ fn proxy(listen: u16, upstream: u16, wire: Arc<Wire>) {
                         }
                         while wire
                             .budget
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(n))
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(n))
                             .is_err()
                         {
                             std::thread::sleep(Duration::from_millis(10));

@@ -101,7 +101,7 @@ impl Tally {
     /// no longer left to transfer in this one.
     pub fn dropped(&self, bytes: u64) {
         let less = |n: &AtomicU64, by: u64| {
-            let _ = n.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(by)));
+            let _ = n.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(by)));
         };
         less(&self.files, 1);
         less(&self.bytes, bytes);

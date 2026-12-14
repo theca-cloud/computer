@@ -48,14 +48,10 @@ refuses to release while the latest `test` run on `dev` is red.
 
 ## 1. The CI image (Woodpecker)
 
-`linux.yaml` runs in `git.pband.ch/theca/ci-computer:<rust>`: Rust, Node, WebKitGTK and the
-app's test tools (`ci/Dockerfile`). After each Rust bump, from a machine logged in to the
-registry:
-
-```sh
-docker login git.pband.ch          # a Gitea token with package write rights
-scripts/ci-image.sh                # amd64, pushed
-```
+`linux.yaml` runs in the shared image `git.pband.ch/pascal/ci-tauri:<version>`: the CI image
+`pascal/ci` (Rust, Node, the tools) plus WebKitGTK, Xvfb, dbus and tauri-driver, built by its
+own repository. The toolchain in `rust-toolchain.toml` and Node in `ui/.nvmrc` are that
+image's: move them with its tag, in one commit.
 
 GitHub's runners install Tauri's prerequisites on each run and follow `rust-toolchain.toml`
 by themselves (rustup).

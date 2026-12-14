@@ -41,7 +41,7 @@ jobs:
         with:
           node-version-file: ui/.nvmrc
       - uses: Swatinem/rust-cache@v2.9.3
-      # Tauri's Linux prerequisites, as in ci/Dockerfile and release.yml;
+      # Tauri's Linux prerequisites, as in pascal/ci-tauri's Dockerfile and release.yml;
       # fuse3 for the drive's scenarios (fusermount3; /dev/fuse is the
       # runner's user's).
       - name: Linux packages

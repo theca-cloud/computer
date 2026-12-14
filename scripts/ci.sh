@@ -10,7 +10,7 @@
 #         `timeout` is
 #   app   the app driven through its window (Linux: tauri-driver, under a
 #         virtual screen; the CI image has them)
-#   deny  licenses, advisories, sources (Rust and the page's npm packages)
+#   audit licenses, advisories, sources (Rust and the page's npm packages); CI's first step
 #   service  (not in `all`: it needs Docker and a privileged container, so
 #         GitHub's runner and a developer's machine, not Woodpecker) the
 #         theca-cli package installed on a systemd machine, the daemon run as
@@ -28,9 +28,9 @@ export SQLX_OFFLINE=true
 step=${1:-all}
 filter=${2:-}
 case "$step" in
-    all | lint | test | app | deny | service) ;;
+    all | audit | lint | test | app | service) ;;
     *)
-        echo "usage: scripts/ci.sh [lint|test [<filter>]|app|deny|service]" >&2
+        echo "usage: scripts/ci.sh [audit|lint|test [<filter>]|app|service]" >&2
         exit 2
         ;;
 esac
@@ -220,7 +220,7 @@ if [ "$step" = app ] || { [ "$step" = all ] && [ "$(uname)" = Linux ]; }; then
         dbus-run-session -- xvfb-run -a \
         cargo test --features gui,custom-protocol,self-update --test app self_update
 fi
-if [ "$step" = all ] || [ "$step" = deny ]; then
+if [ "$step" = all ] || [ "$step" = audit ]; then
     cargo deny --all-features check
     # Every dependency: the page bundles its devDependencies (--omit=dev would
     # audit nothing). Lows let through: deepmerge's, in vite-plugin-svelte at
