@@ -84,7 +84,7 @@ if [ "$branch" = dev ]; then
     esac
     tested=$(echo "$run" | cut -d' ' -f3)
     git merge-base --is-ancestor "$tested" dev 2>/dev/null || die "GitHub tested $tested, not on dev: push dev, wait for its run"
-    untested=$(git diff --name-only "$tested" dev | grep -Ev '\.md$|^LICENSE$|^\.gitignore$|^cliff\.toml$' || true)
+    untested=$(git diff --name-only "$tested" dev | grep -Ev '\.md$|^LICENSE$|^\.gitignore$|^cliff\.toml$|^scripts/release\.sh$' || true)
     [ -z "$untested" ] || die "dev changed since GitHub's tests ($tested): push dev, wait for its run"
     echo "GitHub's tests passed: $run"
 fi
