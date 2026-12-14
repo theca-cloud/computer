@@ -7,7 +7,7 @@ when:
   - event: push
     # Nothing built or tested changed: docs, repo housekeeping.
     path:
-      exclude: ["**/*.md", "LICENSE", ".gitignore", "cliff.toml"]
+      exclude: ["**/*.md", "LICENSE", ".gitignore", "cliff.toml", "scripts/release.sh"]
   # prod and the version tags, whatever changed: Woodpecker can't reuse a
   # commit's earlier run, and release.yaml waits on this one.
   - event: push

@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Releases `dev` into `prod` (or a hotfix already on `prod`): runs scripts/ci.sh,
-# merges with --no-ff, bumps the version in Cargo.toml / package.json, prepends
+# Releases `dev` into `prod` (or a hotfix already on `prod`): merges with --no-ff,
+# bumps the version in Cargo.toml / package.json, prepends
 # the release to CHANGELOG.md (git-cliff, cliff.toml), writes the release's
 # client state for the upgrade test, commits it all as the version (`1.2.3`),
 # tags it, and fast-forwards `dev`. Never pushes.
@@ -88,7 +88,6 @@ if [ "$branch" = dev ]; then
     [ -z "$untested" ] || die "dev changed since GitHub's tests ($tested): push dev, wait for its run"
     echo "GitHub's tests passed: $run"
 fi
-scripts/ci.sh || die "scripts/ci.sh failed: nothing released"
 
 if [ "$branch" = dev ]; then
     git checkout -q prod
