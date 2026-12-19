@@ -580,6 +580,8 @@ fn using_lists_the_environment_variables() {
     variables.insert("THECA_STATS_URL".into());
     // The service's unit sets it; the usage report reads it, not clap.
     variables.insert("THECA_SERVICE".into());
+    // WebKit's, which the Linux app sets on NVIDIA's driver (src/gui.rs), not clap.
+    variables.insert("WEBKIT_DISABLE_DMABUF_RENDERER".into());
     assert_eq!(using("Environment variables"), variables);
 }
 
