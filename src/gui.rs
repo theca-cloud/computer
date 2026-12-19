@@ -90,6 +90,44 @@ enum Restart {
     Tauri,
 }
 
+/// Linux with NVIDIA's driver: WebKitGTK's DMA-BUF renderer can't make its
+/// buffers there ("Failed to create GBM buffer of size 760x640: Permission
+/// denied", in the journal) and the window stays empty. The renderer is
+/// turned off by running this binary again in this process's place with
+/// `WEBKIT_DISABLE_DMABUF_RENDERER=1` (setting it here would take `unsafe`'s
+/// `set_var`). A value already set is left alone (`0` keeps the renderer).
+/// Returns when nothing is to be done, or when the binary couldn't be run
+/// again (the window may then stay empty).
+#[cfg(target_os = "linux")]
+fn without_dmabuf_on_nvidia() {
+    use std::os::unix::process::CommandExt;
+    let set = std::env::var_os(DMABUF_OFF).is_some();
+    let nvidia = std::path::Path::new("/sys/module/nvidia").exists();
+    if !dmabuf_off_needed(set, nvidia) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let mut again = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        again.arg0(arg0);
+    }
+    let e = again.args(args).env(DMABUF_OFF, "1").exec();
+    tracing::warn!("NVIDIA's driver, {DMABUF_OFF} not set: started without it ({e})");
+}
+
+#[cfg(target_os = "linux")]
+const DMABUF_OFF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+
+/// Whether to run again without the DMA-BUF renderer: on NVIDIA's driver
+/// (its kernel module loaded), unless the variable is set either way.
+#[cfg(target_os = "linux")]
+fn dmabuf_off_needed(set: bool, nvidia: bool) -> bool {
+    nvidia && !set
+}
+
 /// Kept for the app's life: the engine runs alone on this state.
 struct Lock(
     #[expect(dead_code, reason = "held, never read: its drop releases the lock")] std::fs::File,
@@ -102,6 +140,8 @@ pub fn run(
     background: bool,
     manifest_url: Option<String>,
 ) -> Result<(), tauri::Error> {
+    #[cfg(target_os = "linux")]
+    without_dmabuf_on_nvidia();
     #[cfg(not(feature = "self-update"))]
     let _ = manifest_url;
     let engine = Handle::default();
@@ -1785,6 +1825,17 @@ fn quit(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NVIDIA's driver runs the app again without WebKit's DMA-BUF renderer
+    /// (its window stayed empty); a variable set either way is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dmabuf_renderer_is_off_on_nvidia_unless_chosen() {
+        assert!(dmabuf_off_needed(false, true));
+        assert!(!dmabuf_off_needed(true, true));
+        assert!(!dmabuf_off_needed(false, false));
+        assert!(!dmabuf_off_needed(true, false));
+    }
 
     /// Only a fresh install gets autostart turned on, once: an upgrade (an
     /// account, no row yet) is left as the user has it, and nothing decided

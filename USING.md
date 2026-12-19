@@ -233,6 +233,7 @@ A command exits with 0 on success, and anything else on an error. The codes belo
 | `THECA_NO_KEYRING` | `login`: set (to anything but `0`, `false`, `no` or `off`), keeps the app password in the state file (`--no-keyring`) |
 | `THECA_STATS_URL` | Where the update checks and the usage report go, instead of `https://stats.theca.rs` (a collector of your own: the `thecacloud/stats` image). A debug build, which no package is, has none by default |
 | `THECA_SERVICE` | Set to `1` by the service's unit (`theca@.service`): the usage report says it is made by a service. Nothing else reads it |
+| `WEBKIT_DISABLE_DMABUF_RENDERER` | Linux app: set to `1` by the app itself on a computer with NVIDIA's driver, whose window stays empty otherwise. Set to `0` to keep WebKit's DMA-BUF renderer |
 | `RUST_LOG` | What the log shows, on the error output and in the log files, over `theca logs --level`: `theca=debug` for more |
 
 ### Logs
