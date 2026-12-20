@@ -9,7 +9,8 @@ Installing it, the app password and the keychain, drives, CLI use (commands, exi
 Prerequisites: Rust (pinned in `rust-toolchain.toml`), Node, Docker and `cargo install --locked cargo-deny`. The end-to-end tests run `core`'s server, built from the pinned release's sources (`scripts/ci.sh` does it). On Linux, the app needs WebKitGTK 4.1 and appindicator (Tauri's prerequisites).
 
 ```sh
-scripts/dev.sh                 # the tests' Postgres (port in .env), idempotent
+scripts/dev.sh                 # the tests' Postgres (port in .env), idempotent; a worktree has its own
+scripts/dev.sh --down          # stops them (data/ stays): before `git worktree remove`
 npm --prefix ui ci             # the app's page, once
 cargo run -- --help            # the CLI (no app in this build)
 npm --prefix ui run build && cargo run --features gui,custom-protocol   # the app

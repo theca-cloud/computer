@@ -1,7 +1,22 @@
 // What a library's line says of its state.
 import type { BadgeVariant } from '#lib/components/ui/badge/index.js';
-import type { Pair } from '#lib/app.svelte.js';
+import type { Pair, Progress } from '#lib/app.svelte.js';
+import { formatSize } from '#lib/format.js';
 import { m } from '#lib/paraglide/messages.js';
+
+/** What a library that is plainly syncing has left to transfer: none for a paused, stopped or failed one. */
+export function transfer(pair: Pair): Progress | null {
+	if (pair.paused || pair.stopped || pair.error || pair.activity !== 'syncing') return null;
+	const progress = pair.progress;
+	if (!progress) return null;
+	// More done than planned (a file that grew, one dropped from the plan) is
+	// nothing left, never a negative number or a bar past its end.
+	return {
+		...progress,
+		files_done: Math.min(progress.files_done, progress.files),
+		bytes_done: Math.min(progress.bytes_done, progress.bytes)
+	};
+}
 
 export type Shown = {
 	text: string;
@@ -31,7 +46,21 @@ export function pairStatus(pair: Pair): Shown {
 			variant: 'secondary',
 			dot: 'bg-muted-foreground'
 		}),
-		syncing: () => ({ text: m.activity_syncing(), variant: 'default', dot: 'bg-blue-500' }),
+		syncing: () => {
+			const left = transfer(pair);
+			return {
+				text: left
+					? m.activity_syncing_progress({
+							files: left.files,
+							done: left.files_done,
+							doneSize: formatSize(left.bytes_done),
+							size: formatSize(left.bytes)
+						})
+					: m.activity_syncing(),
+				variant: 'default',
+				dot: 'bg-blue-500'
+			};
+		},
 		'listing the library': () => ({
 			text: m.activity_listing(),
 			variant: 'default',

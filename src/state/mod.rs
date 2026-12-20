@@ -16,6 +16,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use theca_common::api;
 use uuid::Uuid;
 
+use crate::progress::Counts;
+
 mod migrations;
 
 /// A fresh state's schema, at `VERSION`. A change to it is a new migration
@@ -169,9 +171,18 @@ CREATE TABLE setting (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE progress (
+    pair INTEGER PRIMARY KEY REFERENCES pair ON DELETE CASCADE,
+    files INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    files_done INTEGER NOT NULL,
+    bytes_done INTEGER NOT NULL,
+    started_at INTEGER NOT NULL
+);
 "#;
 
-const VERSION: i32 = 6;
+const VERSION: i32 = 7;
 
 /// The oldest version migrated (`0.2.0`'s): before it, the schema was
 /// rewritten in place, and a state is deleted by hand.
@@ -179,11 +190,12 @@ const OLDEST: i32 = 2;
 
 /// The migration steps, from `OLDEST` + 1 up to `VERSION`: one per version,
 /// never edited once released (`scripts/ci.sh`).
-const STEPS: [fn(&rusqlite::Transaction<'_>) -> Result<()>; 4] = [
+const STEPS: [fn(&rusqlite::Transaction<'_>) -> Result<()>; 5] = [
     migrations::v3::migrate,
     migrations::v4::migrate,
     migrations::v5::migrate,
     migrations::v6::migrate,
+    migrations::v7::migrate,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +244,9 @@ pub enum Update {
     Offered { account: i64, libraries: Vec<Offer> },
     /// A library new to the account, listed (`notify`): an OS notification.
     NewLibrary { account: i64, name: String },
+    /// What a pair's running round has left to transfer, or (`None`) that it
+    /// no longer transfers.
+    Progress { pair: i64, progress: Option<Counts> },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -991,6 +1006,68 @@ impl State {
         Ok(())
     }
 
+    /// What the pair's running round has left to transfer, written for
+    /// `theca status`. Not published: the engine says it to the window as
+    /// often as the window can use, and writes it here less often.
+    pub fn set_progress(&self, pair: i64, counts: &Counts) -> Result<()> {
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        self.db().execute(
+            "INSERT INTO progress (pair, files, bytes, files_done, bytes_done, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (pair) DO UPDATE SET files = ?2, bytes = ?3,
+                 files_done = ?4, bytes_done = ?5, started_at = ?6",
+            params![
+                pair,
+                n(counts.files),
+                n(counts.bytes),
+                n(counts.files_done),
+                n(counts.bytes_done),
+                counts.started_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The pair's round no longer transfers.
+    pub fn clear_progress(&self, pair: i64) -> Result<()> {
+        self.db()
+            .execute("DELETE FROM progress WHERE pair = ?1", params![pair])?;
+        Ok(())
+    }
+
+    /// An engine starting: no round of an earlier one runs, whatever it left
+    /// (a crash, a kill).
+    pub fn clear_all_progress(&self) -> Result<()> {
+        self.db().execute("DELETE FROM progress", [])?;
+        Ok(())
+    }
+
+    /// The pairs whose round transfers now, by pair.
+    pub fn progress(&self) -> Result<Vec<(i64, Counts)>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT pair, files, bytes, files_done, bytes_done, started_at
+             FROM progress ORDER BY pair",
+        )?;
+        let rows = statement.query_map([], |r| {
+            let n = |i: usize| {
+                r.get::<_, i64>(i)
+                    .map(|v| u64::try_from(v).unwrap_or_default())
+            };
+            Ok((
+                r.get(0)?,
+                Counts {
+                    files: n(1)?,
+                    bytes: n(2)?,
+                    files_done: n(3)?,
+                    bytes_done: n(4)?,
+                    started_at: r.get(5)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// The account's engine stopped on `error`: said on the pair until its
     /// next activity.
     pub fn set_error(&self, pair: i64, error: &str) -> Result<()> {
@@ -1161,8 +1238,9 @@ impl State {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE pair SET seq = seq + 1 WHERE id = ?1", [pair])?;
         tx.execute(
+            // Nothing for a pair removed meanwhile (theca/computer#113).
             "INSERT INTO entry (pair, node, parent, name, is_file, version, size, mtime, file_id, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT seq FROM pair WHERE id = ?1))
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, seq FROM pair WHERE id = ?1
              ON CONFLICT (pair, node) DO UPDATE SET
                  parent = excluded.parent, name = excluded.name, is_file = excluded.is_file,
                  version = excluded.version, size = excluded.size, mtime = excluded.mtime,
@@ -1289,6 +1367,22 @@ impl State {
 
     pub fn set_drive_limit(&self, bytes: u64) -> Result<()> {
         self.set_setting("drive_limit", &bytes.to_string())
+    }
+
+    /// Whether the app says a sync finished and a new library by OS
+    /// notification: on unless the setting is `off` (a missing, unknown or
+    /// invalid value reads as the default). A stop and an update offered are
+    /// always notified; this is the one place that reads it.
+    pub fn notifications(&self) -> Result<bool> {
+        Ok(self.setting("notifications")?.as_deref() != Some("off"))
+    }
+
+    pub fn set_notifications(&self, on: bool) -> Result<()> {
+        if on {
+            self.clear_setting("notifications")
+        } else {
+            self.set_setting("notifications", "off")
+        }
     }
 
     /// The settings stored at `path`, read without opening the state (no
@@ -1432,11 +1526,16 @@ impl State {
     ) -> Result<()> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let followed: bool = tx.query_row(
-            "SELECT position IS NOT NULL FROM pair WHERE id = ?1",
-            [pair],
-            |r| r.get(0),
-        )?;
+        // A pair removed meanwhile is no more followed than a forgotten
+        // base (theca/computer#113).
+        let followed: bool = tx
+            .query_row(
+                "SELECT position IS NOT NULL FROM pair WHERE id = ?1",
+                [pair],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         if !followed {
             return Ok(());
         }
@@ -1678,9 +1777,11 @@ fn put_remote(
     node: Uuid,
     state: Option<&RemoteState>,
 ) -> rusqlite::Result<()> {
+    // Nothing for a pair removed meanwhile (theca/computer#113): its rows
+    // would fail the foreign key.
     tx.execute(
         "INSERT OR REPLACE INTO remote (pair, node, gone, parent, name, is_file, version, size, modified)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM pair WHERE id = ?1)",
         params![
             pair,
             node.to_string(),
@@ -1711,6 +1812,76 @@ mod tests {
             .notify(Some(p.account), Some(id), "error", None, "stopped", None)
             .unwrap();
         assert!(state.notices().unwrap().is_empty());
+    }
+
+    /// An engine that read its pairs just before a removal writes about the
+    /// removed pair: every writer takes it for nothing to do, so the engine
+    /// goes on (theca/computer#113; it stopped for 30 s on "FOREIGN KEY
+    /// constraint failed" or on the pair's missing row).
+    #[test]
+    fn every_writer_takes_a_removed_pair_for_nothing_to_do() {
+        let state = State::memory().unwrap();
+        let id = pair(&state);
+        let p = state.pair(id).unwrap().unwrap();
+        state.remove_pair(&p).unwrap();
+        assert!(state.pair(id).unwrap().is_none(), "the pair was there");
+        let node = Uuid::from_u128(4);
+        let one = [(node, Some(state_of("x")))];
+        state.set_paused(id, true).unwrap();
+        state.set_stopped(id, Some(&Stop::LibraryDeleted)).unwrap();
+        state.set_pair_path(id, Path::new("/x"), None).unwrap();
+        state.set_activity(id, "syncing", true).unwrap();
+        state.set_error(id, "boom").unwrap();
+        state.set_library(id, "L", true).unwrap();
+        state.forget_base(id).unwrap();
+        state.reset_position(id).unwrap();
+        state.set_kept(id, node, true).unwrap();
+        state.set_free(id, node).unwrap();
+        state.clear_free(id, node).unwrap();
+        state.set_used(id, node, 1).unwrap();
+        state.stamp(id, &entry()).unwrap();
+        state.stamp_gone(id, node).unwrap();
+        state.synced(id, &entry(), None, &[]).unwrap();
+        state.delete_entry(id, node).unwrap();
+        state.clear_remote(id, &[node]).unwrap();
+        let at = Some(theca_common::api::Position::Seq(1));
+        state.record_remote(id, &one, at).unwrap();
+        state.record_feed(id, &one, at).unwrap();
+        // Nothing of it was written.
+        assert!(state.entries(id).unwrap().is_empty());
+        assert!(state.remote(id).unwrap().is_empty());
+    }
+
+    /// A write transaction that reads before it writes waits for another
+    /// connection's commit instead of failing at once with "database is
+    /// locked" (a deferred one is refused when the other committed after its
+    /// read; theca/computer#113, two accounts of one state).
+    #[test]
+    fn a_write_waits_for_another_connections_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let state = State::open(&path).unwrap();
+        let id = pair(&state);
+        state
+            .record_remote(id, &[], Some(theca_common::api::Position::Seq(1)))
+            .unwrap();
+        // Another connection (another account's engine) holds the write
+        // lock, and commits a change 300 ms later.
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other
+                .execute_batch("UPDATE pair SET activity = 'other'; COMMIT")
+                .unwrap();
+        });
+        // `record_feed` reads the pair first, then writes.
+        let x = Uuid::from_u128(8);
+        state
+            .record_feed(id, &[(x, Some(state_of("x")))], None)
+            .unwrap();
+        holder.join().unwrap();
+        assert_eq!(state.remote(id).unwrap().len(), 1);
     }
 
     /// A pair syncs nothing when stopped, or when its account's engine
@@ -2081,6 +2252,22 @@ mod tests {
         state.set_drive_limit(5_000_000_000).unwrap();
         state.set_drive_limit(20_000_000_000).unwrap();
         assert_eq!(state.drive_limit().unwrap(), Some(20_000_000_000));
+    }
+
+    /// The OS notifications of a sync finished and a new library are on until
+    /// turned off; whatever else is stored reads as on (theca/computer#5).
+    #[test]
+    fn notifications_are_on_until_turned_off() {
+        let state = State::memory().unwrap();
+        assert!(state.notifications().unwrap());
+        state.set_notifications(false).unwrap();
+        assert!(!state.notifications().unwrap());
+        state.set_notifications(true).unwrap();
+        assert!(state.notifications().unwrap());
+        for other in ["", "on", "OFF", "false"] {
+            state.set_setting("notifications", other).unwrap();
+            assert!(state.notifications().unwrap(), "{other:?}");
+        }
     }
 
     /// A round still running when the base is forgotten (`locate`) doesn't

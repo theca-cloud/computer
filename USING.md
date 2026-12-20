@@ -102,6 +102,10 @@ The same step asks what libraries added to the account later do, changeable in t
 
 A library you removed is never added again by itself.
 
+## What is left to sync
+
+While a library transfers files, the window shows how many of its files and bytes are done and a bar, the sidebar and the tray what is left of every library together, and `theca status` the same on the library's line (`syncing, 1084 of 1204 files left (2.1 GiB of 3.2 GiB)`). A sync that ran for a minute or more and ended up to date is said by one notification, and so is a library new to an account: **Settings, Notifications** turns these two off. A folder that stops syncing, and an update waiting, are always notified.
+
 ## Ignore files
 
 A file named `.thecaignore` keeps what it names from being uploaded, in its folder and every folder below it. Its patterns are `.gitignore`'s, with git's rules:
@@ -138,7 +142,7 @@ The entry's top level is Theca's: a drive's folder is never renamed, moved or de
 - **What counts as a use** (the limit frees the least recently used first): every open on Linux; on Windows, an open by any program but Theca; on macOS, an open through Finder or "Open With" (a file read by a script isn't seen as used). A file never opened since its download counts from its download.
 - **Offline**, a file already downloaded opens; one that isn't fails to open (Theca says so on Windows and Linux; Finder shows its error on a Mac).
 - **A drive paused or stopped** stays in the entry, as a synced folder stays on disk: a file already downloaded opens, one that isn't fails to open, and what you change waits until the drive syncs again.
-- **Removing a drive** moves the edits not uploaded yet to `<default folder>/<library> (not uploaded)`, never deleted; everything else goes (it is on the server). The last drive takes the entry with it. On a Mac, an edit macOS holds and can't upload yet (offline) keeps the drive from being removed: the removal says so, and works once it is online. Uninstalling Theca on Windows removes its drives first, the same way.
+- **Removing a drive** moves the edits not uploaded yet to `<default folder>/<library> (not uploaded)`, never deleted; everything else goes (it is on the server). Which files are the edits is decided when Theca lets the drive go, so a file a program saves into it meanwhile is kept too; a program still writing into a file of the drive after that gets an error. On Linux and Windows, while Theca runs (the app, or `theca run`), the running Theca finishes the removal, within a few seconds: `theca remove` waits for it (30 seconds at most, then says it goes on by itself), says where what wasn't uploaded goes, and a notice says how many files were kept; the app doesn't wait, and its notice says the same. A drive added again meanwhile is refused until the removal is done. The last drive takes the entry with it. On a Mac, an edit macOS holds and can't upload yet (offline) keeps the drive from being removed: the removal says so, and works once it is online. Uninstalling Theca on Windows removes its drives first, the same way.
 - **On Linux, a file saved into `~/theca-drives` while Theca wasn't running** (so not into a drive) stops every drive until you move it out; the drives then come back by themselves.
 
 ## Starting with the computer
@@ -188,6 +192,10 @@ theca service off    # stops the service and removes it
 
 **A Mac** needs nothing more than the app at login: there is no service for the CLI.
 
+## Keyboard and screen readers
+
+The app's window works with the keyboard alone: **Tab** and **Shift+Tab** move between its controls, **Enter** and **Space** press them, **Escape** closes a dialog. It works with a screen reader, in the light and the dark theme, and meets WCAG 2.2 AA; every screen is checked with axe (an automated checker) on each change. The tray menu, the notifications and the folder picker belong to your system, which makes them accessible. A problem you meet with either: tell us on [Discord](https://discord.gg/JBTfacSm4G) or open an [issue](https://github.com/theca-cloud/computer/issues).
+
 ## CLI use
 
 ```sh
@@ -225,6 +233,7 @@ A command exits with 0 on success, and anything else on an error. The codes belo
 | `THECA_NO_KEYRING` | `login`: set (to anything but `0`, `false`, `no` or `off`), keeps the app password in the state file (`--no-keyring`) |
 | `THECA_STATS_URL` | Where the update checks and the usage report go, instead of `https://stats.theca.rs` (a collector of your own: the `thecacloud/stats` image). A debug build, which no package is, has none by default |
 | `THECA_SERVICE` | Set to `1` by the service's unit (`theca@.service`): the usage report says it is made by a service. Nothing else reads it |
+| `WEBKIT_DISABLE_DMABUF_RENDERER` | Linux app: set to `1` by the app itself on a computer with NVIDIA's driver, whose window stays empty otherwise. Set to `0` to keep WebKit's DMA-BUF renderer |
 | `RUST_LOG` | What the log shows, on the error output and in the log files, over `theca logs --level`: `theca=debug` for more |
 
 ### Logs

@@ -71,7 +71,7 @@
 </script>
 
 <div id="logs-settings" class="grid gap-2">
-	<h3 class="font-medium">{m.logs()}</h3>
+	<h2 class="font-medium">{m.logs()}</h2>
 	<div class="flex flex-wrap items-center gap-2">
 		<Label for="log-level">{m.logs_level()}</Label>
 		<select
@@ -92,7 +92,7 @@
 		<span class="text-muted-foreground">MB</span>
 	</div>
 	<div class="grid gap-1">
-		<p class="truncate text-xs text-muted-foreground" title={folder ?? ''}>
+		<p class="text-xs break-all text-muted-foreground">
 			{folder ?? m.logs_none()}{isDefault ? ` (${m.logs_default()})` : ''}
 		</p>
 		<div class="flex flex-wrap gap-2">

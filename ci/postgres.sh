@@ -16,7 +16,9 @@ MINGW* | MSYS*)
     # EDB's binaries, unpacked: 30 s, where Chocolatey's installer takes 10 min.
     curl -fsSL -o "$RUNNER_TEMP/postgres.zip" \
         https://get.enterprisedb.com/postgresql/postgresql-18.6-5-windows-x64-binaries.zip
-    unzip -q "$RUNNER_TEMP/postgres.zip" -d "$RUNNER_TEMP"
+    # Windows' own tar (bsdtar) reads a zip: the runner image dropped unzip
+    # (2026-12), and Git Bash's GNU tar, first on PATH, reads no zip.
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$RUNNER_TEMP/postgres.zip" -C "$RUNNER_TEMP"
     bin=$RUNNER_TEMP/pgsql/bin
     ;;
 *)

@@ -16,12 +16,14 @@
 	import { keepFiles } from '#lib/drive-actions.js';
 	import { ago, formatSize } from '#lib/format.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import { pairStatus } from '#lib/status.js';
+	import { pairStatus, transfer } from '#lib/status.js';
 
 	let { pair }: { pair: Pair } = $props();
 
 	let details = $state(false);
 	const status = $derived(pairStatus(pair));
+	/** What its round has left to transfer, while it is plainly syncing. */
+	const left = $derived(transfer(pair));
 	const drive = $derived(pair.drive);
 
 	const setPaused = (paused: boolean) =>
@@ -56,13 +58,13 @@
 </script>
 
 <li
-	class="flex items-start gap-1 rounded-xl border bg-card p-2 text-card-foreground shadow-xs"
+	class="flex flex-wrap items-start gap-1 rounded-xl border bg-card p-2 text-card-foreground shadow-xs"
 	data-library={pair.library_name}
 >
 	<button
 		type="button"
-		class="flex min-w-0 flex-1 items-start gap-3 rounded-lg p-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-		aria-label={m.library_more({ library: pair.library_name })}
+		class="flex min-w-0 flex-1 items-start gap-3 rounded-lg p-1 text-left"
+		aria-haspopup="dialog"
 		onclick={() => (details = true)}
 	>
 		<span
@@ -88,7 +90,7 @@
 				</span>
 				{#if !pair.writable}<Badge variant="outline">{m.read_only()}</Badge>{/if}
 			</span>
-			<span class="truncate text-xs text-muted-foreground" title={pair.path}>{pair.path}</span>
+			<span class="text-xs break-all text-muted-foreground">{pair.path}</span>
 			<span class="flex items-center gap-1.5 text-xs">
 				<span class={['size-1.75 shrink-0 rounded-full', status.dot]}></span>
 				<span class="truncate">{status.text}</span>
@@ -142,6 +144,22 @@
 			<DropdownMenu.Item variant="destructive" onSelect={remove}>{m.remove()}</DropdownMenu.Item>
 		</DropdownMenu.Content>
 	</DropdownMenu.Root>
+	{#if left}
+		<!-- On its own line, outside the button, whose children a reader doesn't separate. -->
+		<span
+			role="progressbar"
+			aria-label={m.progress_label({ library: pair.library_name })}
+			aria-valuemin={0}
+			aria-valuemax={left.bytes}
+			aria-valuenow={left.bytes_done}
+			class="mx-1 block h-1 basis-full overflow-hidden rounded-full bg-muted"
+		>
+			<span
+				class="block h-full rounded-full bg-primary"
+				style="width: {left.bytes ? Math.min(100, (100 * left.bytes_done) / left.bytes) : 0}%"
+			></span>
+		</span>
+	{/if}
 </li>
 
 <Sheet.Root bind:open={details}>

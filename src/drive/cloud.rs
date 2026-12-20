@@ -432,6 +432,22 @@ impl Drives {
             .file_name()
             .ok_or_else(|| io::Error::other("a drive has no name"))?
             .to_owned();
+        // A drive being removed (its journal is written before its pair
+        // leaves the state) is never served again: an account's engine that
+        // read its pairs just before may still ask, after `withdraw`, which
+        // takes the table's lock (theca/computer#53). Looked at before the
+        // root is connected (a late ask would reopen one `withdraw` just
+        // closed, which then can't be unregistered), and again under the lock.
+        let being_removed = || {
+            self.registry
+                .state
+                .get()
+                .and_then(|state| super::journal_beside(state, pair.id))
+                .is_some_and(|journal| journal.exists())
+        };
+        if being_removed() {
+            return Err(io::Error::other("it is being removed"));
+        }
         let mut connection = lock(&self.connection);
         if connection.is_none() {
             let root = long(drives);
@@ -442,6 +458,9 @@ impl Drives {
             *connection = Some(Session::new().connect(&root, filter).map_err(failed)?);
         }
         let mut table = lock_write(&self.registry.table);
+        if being_removed() {
+            return Err(io::Error::other("it is being removed"));
+        }
         if let Some(listed) = table.get(&pair.id) {
             // Listed already: what serves it changed.
             *lock(&listed.fetcher) = fetcher;

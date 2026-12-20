@@ -18,10 +18,10 @@
 	--secondary: oklch(0.97 0 0);
 	--secondary-foreground: oklch(0.205 0 0);
 	--muted: oklch(0.97 0 0);
-	--muted-foreground: oklch(0.556 0 0);
+	--muted-foreground: oklch(0.528 0 0); /* #6b6b6b: 4.5:1 on the muted grey too (WCAG 1.4.3) */
 	--accent: oklch(0.97 0 0);
 	--accent-foreground: oklch(0.205 0 0);
-	--destructive: oklch(0.577 0.245 27.325);
+	--destructive: oklch(0.53 0.225 27.3); /* red text on its own tint stays at 4.5:1 */
 	--border: oklch(0.922 0 0);
 	--input: oklch(0.922 0 0);
 	--ring: oklch(0.6 0.118 184.704);
@@ -44,7 +44,7 @@
 		--muted-foreground: oklch(0.708 0 0);
 		--accent: oklch(0.269 0 0);
 		--accent-foreground: oklch(0.985 0 0);
-		--destructive: oklch(0.704 0.191 22.216);
+		--destructive: oklch(0.78 0.17 22.2); /* red text on its own tint stays at 4.5:1, hovered too */
 		--border: oklch(1 0 0 / 10%);
 		--input: oklch(1 0 0 / 15%);
 		--ring: oklch(0.6 0.118 184.704);
@@ -82,7 +82,15 @@
 
 @layer base {
 	* {
-		@apply border-border outline-ring/50;
+		@apply border-border;
+	}
+	/* The one focus indicator, on everything focusable: the primary teal against the page is
+	   5.4:1 in light and 8:1 in dark (WCAG 1.4.11 asks 3:1), with a gap so it also reads around
+	   a teal button. The components have no focus style of their own. (The web app's copy of
+	   this rule is written to outweigh @tailwindcss/forms, which this page doesn't use.) */
+	:focus-visible {
+		outline: 2px solid var(--primary);
+		outline-offset: 2px;
 	}
 	body {
 		@apply bg-background text-foreground;
@@ -102,5 +110,18 @@
 	   A grid-cols-* utility still wins. */
 	.grid {
 		grid-template-columns: minmax(0, 1fr);
+	}
+}
+
+/* No animation or transition for whoever asked the system for less motion (WCAG 2.3.3): the
+   dialogs' and the sheet's included, whose classes are the components'. */
+@media (prefers-reduced-motion: reduce) {
+	*,
+	::before,
+	::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
 	}
 }

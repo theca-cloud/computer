@@ -24,6 +24,8 @@
 
 <DialogPortal {...portalProps}>
 	<Dialog.Overlay />
+	<!-- The container takes the focus when the dialog opens, never a control: its `outline-none` is the
+	     one the base layer's outline leaves alone (the rule is for what a user tabs to). -->
 	<DialogPrimitive.Content
 		bind:ref
 		data-slot="dialog-content"

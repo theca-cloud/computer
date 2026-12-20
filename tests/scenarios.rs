@@ -777,7 +777,7 @@ async fn removing_a_pair_or_an_account() {
     a.write("new.txt", "never uploaded");
 
     let kept = theca::ops::remove(&a.state(), &a.pair(), true).unwrap();
-    assert_eq!(kept, 2);
+    assert_eq!(kept, theca::ops::Removed::Done(2));
     assert_eq!(
         common::local(&a.folder).keys().collect::<Vec<_>>(),
         ["edited.txt", "new.txt"]

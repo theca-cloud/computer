@@ -81,6 +81,29 @@ impl Drop for Mounted {
     }
 }
 
+impl Mounted {
+    /// Ended without waiting for the session: unmounted (lazily, so a file a
+    /// program still has open keeps answering for its own requests) and the
+    /// folder removed at once, the session joined on a thread of its own,
+    /// which returns when the last program closes its files. Dropped, the
+    /// mount waits for that, however long: the last drive withdrawn while a
+    /// file of it is open would keep the engine from finishing its removal
+    /// (theca/computer#53).
+    fn end(mut self) {
+        unmount(&self.folder);
+        let _ = fs::remove_dir(&self.folder);
+        let session = self.session.take();
+        // Nothing left for `drop` to do (it would unmount and wait again).
+        self.folder = PathBuf::new();
+        std::mem::forget(self);
+        std::thread::spawn(move || {
+            if let Some(session) = session {
+                let _ = session.join();
+            }
+        });
+    }
+}
+
 /// What the file system answers from: the drives listed, by slot.
 #[derive(Default)]
 struct Registry {
@@ -137,8 +160,8 @@ impl Drives {
             }
             table.by_slot.is_empty()
         };
-        if empty {
-            mount.take();
+        if empty && let Some(mounted) = mount.take() {
+            mounted.end();
         }
     }
 
@@ -197,6 +220,15 @@ impl Drives {
             .ok_or_else(|| io::Error::other("a drive has no name"))?
             .to_owned();
         let mut mount = lock(&self.mount);
+        // A drive being removed (its journal sits beside its backing folder,
+        // `<data dir>/drives/<pair>`, which is the path the engine gives a
+        // drive: `drive::backing`; written before its pair leaves the state)
+        // is never served again: an
+        // account's engine that read its pairs just before may still ask,
+        // after `withdraw`, which takes this lock (theca/computer#53).
+        if pair.path.with_extension("removal").exists() {
+            return Err(io::Error::other("it is being removed"));
+        }
         if mount.is_none() {
             *mount = Some(self.mount_on(drives)?);
         }
@@ -1286,6 +1318,45 @@ mod tests {
     fn tid() -> u32 {
         let me = std::fs::read_link("/proc/thread-self").unwrap();
         me.file_name().unwrap().to_str().unwrap().parse().unwrap()
+    }
+
+    /// A drive being removed (its journal sits beside its backing folder) is
+    /// never attached again, listed or served, whatever an engine that read
+    /// its pairs before the removal still asks: `withdraw` had emptied the
+    /// table, and nothing may fill it again (theca/computer#53). Nothing is
+    /// mounted for it either.
+    #[test]
+    fn a_drive_being_removed_is_never_attached_again() {
+        use crate::state::{Mode, Pair};
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("7");
+        std::fs::create_dir(&backing).unwrap();
+        let pair = Pair {
+            id: 7,
+            account: 1,
+            library: uuid::Uuid::nil(),
+            root: uuid::Uuid::nil(),
+            library_name: "Docs".into(),
+            path: backing.clone(),
+            root_file_id: None,
+            position: None,
+            position_event: None,
+            paused: false,
+            stop: None,
+            writable: true,
+            activity: "waiting".into(),
+            error: None,
+            synced_at: None,
+            mode: Mode::Drive,
+        };
+        std::fs::write(backing.with_extension("removal"), "{}").unwrap();
+        let drives = super::Drives::default();
+        let refused = drives
+            .list(&pair, &dir.path().join("drives/Docs"))
+            .unwrap_err();
+        assert!(refused.to_string().contains("being removed"), "{refused}");
+        assert!(!drives.mounted(), "mounted for a drive being removed");
+        assert!(drives.busy(7).is_none());
     }
 
     /// A thread of this process is its own; the kernel (0) and another

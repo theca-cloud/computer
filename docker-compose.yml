@@ -6,6 +6,9 @@ name: theca-computer
 services:
   postgres:
     image: postgres:18
+    # The developer's own user (scripts/dev.sh writes it to .env), so data/ can be removed
+    # without sudo (theca/computer#140).
+    user: ${HOST_USER}
     # Every scenario runs at once, each with a server and a database of its
     # own: with the default 100 connections the suite sits at the limit and a
     # slow machine fails some with "too many clients" (theca/computer#158).

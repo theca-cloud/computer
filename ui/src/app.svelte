@@ -39,7 +39,7 @@
 	<main class="mx-auto grid max-w-2xl gap-8 p-4 text-sm sm:p-6">
 		<Card.Root>
 			<Card.Header>
-				<Card.Title class="text-lg">{m.welcome_title()}</Card.Title>
+				<Card.Title as="h1" class="text-lg">{m.welcome_title()}</Card.Title>
 				<Card.Description>{m.welcome_text()}</Card.Description>
 			</Card.Header>
 			<Card.Content>

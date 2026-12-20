@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.7.0] - 2026-12-20
+
+### Features
+
+- **progress**: The app says what is left to sync, and when a long sync is over (theca/computer#5)
+- **a11y**: The app's window can be used with a keyboard alone and with a screen reader (theca/computer#164)
+
+### Fixes
+
+- **dev**: A worktree's scripts/dev.sh starts services of its own
+- **drive**: Removing a drive keeps what a program saves into it meanwhile, and an engine no longer stops when a pair is removed under it (theca/computer#53, theca/computer#113)
+- **errors**: A computer's error reports carry only the warnings logged since its yes (theca/computer#146)
+- **deps**: Serde 1.0.229 was yanked, update it to 1.0.230
+- **release**: Release.sh does not count its own file as untested
+- **app**: The window is no longer empty on Linux with NVIDIA's driver
+- **ui**: Vite 8.3.8 and semver 7.8.6, for two new advisories
+- **test**: USING.md's environment variables include WebKit's DMA-BUF one
+- **ci**: The Windows runner's Postgres is unpacked by Windows' own tar
+
+### Documentation
+
+- Release.sh no longer needs the CI image, since it runs no tests
+
 ## [1.6.2] - 2026-12-06
 
 ### Fixes

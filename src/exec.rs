@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::drive::busy::{Busy, Taken};
 use crate::local::{self, PART_SUFFIX, Scan};
 use crate::plan::{Action, Level, Parent, Plan, UploadTo};
+use crate::progress::{Seen, Tally};
 use crate::state::{Entry, Pair, RemoteState, State};
 
 /// A file whose modification time is this recent may still be being written:
@@ -68,6 +69,8 @@ pub struct Executor<'a> {
     stepped_aside: HashMap<Uuid, PathBuf>,
     /// A mounted drive's: what its file system is serving.
     busy: Option<&'a Busy>,
+    /// What the round has left to transfer (`progress`), when it transfers.
+    progress: Option<&'a Tally>,
     outcome: Outcome,
 }
 
@@ -97,8 +100,15 @@ impl<'a> Executor<'a> {
             waiting: Vec::new(),
             stepped_aside: HashMap::new(),
             busy: None,
+            progress: None,
             outcome: Outcome::default(),
         })
+    }
+
+    /// The counters its transfers report to.
+    pub fn with_progress(mut self, progress: Option<&'a Tally>) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// A mounted drive's: its rounds leave alone what its file system serves.
@@ -821,6 +831,9 @@ impl<'a> Executor<'a> {
             {
                 // Still being written: next round.
                 self.outcome.again = true;
+                if let Some(progress) = self.progress {
+                    progress.dropped(meta.len());
+                }
                 continue;
             }
             let source = match FileSource::open(&full) {
@@ -845,7 +858,10 @@ impl<'a> Executor<'a> {
         let options = UploadOptions::default();
         let cancel = self.cancel;
         let client = self.client;
-        let (uploader, run) = Uploader::new(client, &options, cancel, |_| {});
+        let mut seen = Seen::new(self.progress);
+        let (uploader, run) = Uploader::new(client, &options, cancel, move |p| {
+            seen.reached(p.uploaded + p.skipped);
+        });
         let mut submitted: futures::stream::FuturesUnordered<_> = jobs
             .iter()
             .enumerate()
@@ -889,6 +905,9 @@ impl<'a> Executor<'a> {
                 );
                 crate::crash_point("uploaded-unrecorded");
                 self.outcome.uploaded += usize::from(!committed.unchanged);
+                if let Some(progress) = self.progress {
+                    progress.file_done();
+                }
                 self.outcome.touched.push(committed.file);
                 // Unchanged: the content was already a version's. When that's
                 // a base no longer current (a stale copy only touched), the
@@ -1033,7 +1052,15 @@ impl<'a> Executor<'a> {
         }
         let path = target.clone();
         match tokio::task::spawn_blocking(move || crate::drive::cloud::hydrate(&path)).await {
-            Ok(Ok(())) => self.outcome.downloaded += 1,
+            Ok(Ok(())) => {
+                self.outcome.downloaded += 1;
+                // Windows fills it in itself, outside the downloader: its
+                // bytes all count now.
+                if let Some(progress) = self.progress {
+                    progress.add_bytes(u64::try_from(state.size).unwrap_or_default());
+                    progress.file_done();
+                }
+            }
             Ok(Err(e)) => self.fail(&target.to_string_lossy(), &Error::Io(e)),
             Err(_) => self.outcome.again = true,
         }
@@ -1072,7 +1099,13 @@ impl<'a> Executor<'a> {
         }
         let options = DownloadOptions::default();
         let cancel = self.cancel;
-        let (downloader, run) = Downloader::new(self.client, &options, cancel, |_| {});
+        let mut seen = Seen::new(self.progress);
+        // The client's count of finished files, as they land: the executor
+        // sees the results only once the whole batch is over.
+        let (downloader, run) = Downloader::new(self.client, &options, cancel, move |p| {
+            seen.reached(p.written + p.skipped);
+            seen.files(p.files_done);
+        });
         let fetched: Vec<_> = jobs
             .iter()
             .map(|(sink, node, state, _)| downloader.submit(*node, state.version, sink))

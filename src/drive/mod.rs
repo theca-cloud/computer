@@ -160,14 +160,25 @@ pub fn evict_synced(path: &Path, e: &state::Entry) -> io::Result<bool> {
 /// Where a drive's removal is journaled: `<data dir>/drives/<pair>.removal`.
 #[cfg(any(target_os = "linux", windows))]
 pub fn journal(state: &State, pair: i64) -> Option<std::path::PathBuf> {
-    let data = state.path()?.parent()?;
-    Some(data.join("drives").join(format!("{pair}.removal")))
+    journal_beside(state.path()?, pair)
+}
+
+/// `journal`, from the path of the state's file.
+#[cfg(any(target_os = "linux", windows))]
+fn journal_beside(state: &Path, pair: i64) -> Option<std::path::PathBuf> {
+    Some(
+        state
+            .parent()?
+            .join("drives")
+            .join(format!("{pair}.removal")),
+    )
 }
 
 /// A drive's removal, journaled in Theca's data folder
-/// (`drives/<pair>.removal`) before the pair leaves the state: what to move
-/// out and where, done again by whoever finds it after a crash (the next
-/// add, remove, or engine start). Without it, edits not uploaded would stay
+/// (`drives/<pair>.removal`) before the pair leaves the state: what the server
+/// has and where to move the rest, done again by whoever finds it after a
+/// crash (the next add, remove, or engine start); which files are the rest is
+/// decided by `finish`, when it walks the folder. Without it, edits not uploaded would stay
 /// in an orphan folder nothing knows, and a later drive reusing the pair's
 /// ID would start in it.
 #[cfg(any(target_os = "linux", windows))]
@@ -184,8 +195,27 @@ pub struct Removal {
     pub backing: std::path::PathBuf,
     /// `<default folder>/<library> (not uploaded)`.
     pub aside: std::path::PathBuf,
-    /// Below the backing folder: edits not uploaded yet.
-    pub waiting: Vec<std::path::PathBuf>,
+    /// The account the drive belonged to, for the notice of what was kept (a
+    /// 1.6.x journal has none: the notice is nobody's).
+    #[serde(default)]
+    pub account: Option<i64>,
+    /// The files the server has, as it has them. A 1.6.x journal has none:
+    /// nothing matches, so every file but a placeholder is moved out.
+    #[serde(default)]
+    pub synced: Vec<Synced>,
+}
+
+/// A file of a drive as the server has it: what `Removal::finish` compares
+/// the file it finds with, so an edit saved after the removal began is never
+/// taken for it.
+#[cfg(any(target_os = "linux", windows))]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Synced {
+    /// Below the drive's folder.
+    pub path: std::path::PathBuf,
+    pub size: i64,
+    pub mtime: i64,
+    pub file_id: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -209,8 +239,10 @@ impl Removal {
         std::fs::rename(&part, journal)
     }
 
-    /// The edits moved out (never over a file there), the mount cleared,
-    /// the backing folder and the journal deleted: the files moved.
+    /// What the server doesn't have as it is here moved out (never over a
+    /// file there), the mount cleared, the backing folder and the journal
+    /// deleted: the files moved. The files are told apart now, not when the
+    /// removal began: what a program saved meanwhile is moved, never deleted.
     pub fn finish(&self) -> io::Result<usize> {
         let step = |what: &'static str| {
             move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
@@ -227,10 +259,10 @@ impl Removal {
         #[cfg(windows)]
         cloud::unregister(self.library).map_err(step("its sync root not removed"))?;
         let mut moved = 0;
-        for rel in &self.waiting {
+        for rel in &self.not_on_server() {
             let (from, to) = (self.backing.join(rel), self.aside.join(rel));
             if from.symlink_metadata().is_err() {
-                // Moved before a crash (a link checked itself, not its target).
+                // Gone since the walk (a link checked itself, not its target).
                 continue;
             }
             if let Some(parent) = to.parent() {
@@ -260,40 +292,104 @@ impl Removal {
     }
 }
 
-/// Drive removals a crash left half done, finished (the drives folder
-/// beside `state`); what can't be finished stays, logged.
+/// How old a removal's journal is when the engine's process takes it up: a
+/// process that removes a drive with no engine running finishes it itself,
+/// within moments, and an engine run without the state's lock (the tests'
+/// in-process ones) must not meet it halfway.
+pub const HANDED_OVER_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Taken by whoever finishes removals in this process (the engine's finisher,
+/// and a removal the process finishes by itself): two never walk one folder at
+/// once.
 #[cfg(any(target_os = "linux", windows))]
-pub fn finish_removals(state: &State) {
+pub(crate) static FINISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The journals of the drive removals not finished (the drives folder beside
+/// `state`), written at least `quiet` ago.
+#[cfg(any(target_os = "linux", windows))]
+fn journals(state: &State, quiet: std::time::Duration) -> Vec<std::path::PathBuf> {
     let Some(drives) = state
         .path()
         .and_then(Path::parent)
         .map(|d| d.join("drives"))
     else {
-        return;
+        return Vec::new();
     };
     let Ok(listed) = std::fs::read_dir(&drives) else {
-        return;
+        return Vec::new();
     };
-    for entry in listed.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "removal") {
-            continue;
+    listed
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "removal"))
+        .filter(|p| {
+            // Not known how old: taken up.
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|written| written.elapsed().ok())
+                .is_none_or(|age| age >= quiet)
+        })
+        .collect()
+}
+
+/// A drive removal is waiting to be finished (a removal handed over to the
+/// running engine, or one a crash left half done), written `quiet` ago at
+/// least.
+#[cfg(any(target_os = "linux", windows))]
+pub fn removals_waiting(state: &State, quiet: std::time::Duration) -> bool {
+    !journals(state, quiet).is_empty()
+}
+
+/// Drive removals not finished yet, written `quiet` ago at least, finished (a
+/// crash left them half done, or the process that removed the drive left them
+/// to the engine that serves it): `drives`, the ones this process serves,
+/// withdraws each drive first. What can't be finished stays, logged; false
+/// then.
+#[cfg(any(target_os = "linux", windows))]
+pub fn finish_removals(state: &State, drives: Option<&Drives>, quiet: std::time::Duration) -> bool {
+    // One at a time in this process, the journals listed once it is its
+    // turn: a removal this very process finishes by itself isn't met halfway.
+    let _one = FINISHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = true;
+    for path in journals(state, quiet) {
+        let read = std::fs::read(&path)
+            .and_then(|j| serde_json::from_slice::<Removal>(&j).map_err(io::Error::other));
+        let removal = match read {
+            Ok(removal) => removal,
+            Err(e) => {
+                tracing::warn!(journal = %path.display(), "a drive's removal not read: {e}");
+                all = false;
+                continue;
+            }
+        };
+        if let Some(drives) = drives {
+            drives.withdraw(removal.pair);
         }
-        let finished = std::fs::read(&path)
-            .and_then(|j| serde_json::from_slice::<Removal>(&j).map_err(io::Error::other))
-            .and_then(|r| r.finish());
-        match finished {
+        match removal.finish() {
             Ok(moved) => {
-                tracing::info!(journal = %path.display(), moved, "a drive's removal finished")
+                tracing::info!(journal = %path.display(), moved, "a drive's removal finished");
+                removal.tell(state, moved);
             }
             Err(e) => {
-                // The disk's: a warning, not an error report
-                tracing::warn!(journal = %path.display(), "a drive's removal not finished: {e}")
+                // The disk's: a warning, not an error report; and the user,
+                // who was told the files go to `aside`, is told they don't.
+                tracing::warn!(journal = %path.display(), "a drive's removal not finished: {e}");
+                removal.notify(
+                    state,
+                    "error",
+                    &format!(
+                        "A removed drive's files couldn't be moved out ({e}): they stay in {}, and Theca tries again",
+                        removal.backing.display()
+                    ),
+                );
+                all = false;
             }
         }
     }
     #[cfg(windows)]
     cloud::release(state);
+    all
 }
 
 /// A drive's folder scanned: a sync pair's scan, each file saying whether
@@ -427,53 +523,95 @@ pub fn local_content(
     Ok((downloaded, waiting))
 }
 
-/// What a drive's removal moves out (Linux, Windows), by path below
-/// `backing`: all but what the server has as it is here (a placeholder, a
-/// file downloaded and as synced). The whole folder is walked, not scanned:
-/// ignored folders, the names the scan skips, links, and a folder that
-/// can't be read (moved whole) are the user's, never deleted unseen.
+/// A drive's files as the server has them (Linux, Windows): what its removal
+/// journals, read before the pair leaves the state.
 #[cfg(any(target_os = "linux", windows))]
-pub fn not_on_server(
-    state: &State,
-    pair: &crate::state::Pair,
-    backing: &Path,
-) -> state::Result<Vec<std::path::PathBuf>> {
+pub fn synced_files(state: &State, pair: &crate::state::Pair) -> state::Result<Vec<Synced>> {
     let entries = state.entries(pair.id)?;
-    let synced = paths(&entries, pair.root);
-    let mut out = Vec::new();
-    let mut folders = vec![std::path::PathBuf::new()];
-    while let Some(rel) = folders.pop() {
-        let listed = std::fs::read_dir(backing.join(&rel)).and_then(|dir| {
-            dir.map(|e| e.map(|e| e.file_name()))
-                .collect::<io::Result<Vec<_>>>()
-        });
-        let Ok(names) = listed else {
-            // The drive's folder itself unreadable: its removal fails there.
-            if !rel.as_os_str().is_empty() {
-                out.push(rel);
-            }
-            continue;
-        };
-        for name in names {
-            let child = rel.join(name);
-            let abs = backing.join(&child);
-            match std::fs::symlink_metadata(&abs) {
-                Ok(m) if m.is_dir() => folders.push(child),
-                Ok(m) if m.is_file() => {
-                    let on_server = is_placeholder(&abs)
-                        || synced.get(&child).is_some_and(|e| {
-                            e.is_file
-                                && local::unchanged(&abs, e.size, e.mtime, e.file_id.as_deref())
-                        });
-                    if !on_server {
-                        out.push(child);
-                    }
-                }
-                _ => out.push(child),
-            }
+    Ok(paths(&entries, pair.root)
+        .into_iter()
+        .filter(|(_, e)| e.is_file)
+        .map(|(path, e)| Synced {
+            path,
+            size: e.size,
+            mtime: e.mtime,
+            file_id: e.file_id.clone(),
+        })
+        .collect())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Removal {
+    /// Said to the user once the removal was finished by someone but the user
+    /// who asked for it (the engine's process, after a hand-over or a crash):
+    /// what was kept, and where.
+    fn tell(&self, state: &State, moved: usize) {
+        if moved == 0 {
+            return;
+        }
+        let message = format!(
+            "A removed drive had {} the server didn't have: kept in {}",
+            crate::engine::plural(moved, "file"),
+            self.aside.display()
+        );
+        self.notify(state, "info", &message);
+    }
+
+    /// A notice about the removal, the account's: nobody's once the account
+    /// is gone too (`remove-account`, whose notice would fail its foreign
+    /// key and say nothing).
+    fn notify(&self, state: &State, level: &str, message: &str) {
+        let account = self
+            .account
+            .filter(|a| state.account(*a).ok().flatten().is_some());
+        if let Err(e) = state.notify(account, None, level, None, message, None) {
+            tracing::warn!("a removal's notice not made: {e}");
         }
     }
-    Ok(out)
+
+    /// What the removal moves out, by path below the backing folder: all but
+    /// what the server has as it is here (a placeholder, a file downloaded
+    /// and as synced). The whole folder is walked, not scanned: ignored
+    /// folders, the names the scan skips, links, and a folder that can't be
+    /// read (moved whole) are the user's, never deleted unseen.
+    fn not_on_server(&self) -> Vec<std::path::PathBuf> {
+        let backing = self.backing.as_path();
+        let synced: std::collections::HashMap<&Path, &Synced> =
+            self.synced.iter().map(|s| (s.path.as_path(), s)).collect();
+        let mut out = Vec::new();
+        let mut folders = vec![std::path::PathBuf::new()];
+        while let Some(rel) = folders.pop() {
+            let listed = std::fs::read_dir(backing.join(&rel)).and_then(|dir| {
+                dir.map(|e| e.map(|e| e.file_name()))
+                    .collect::<io::Result<Vec<_>>>()
+            });
+            let Ok(names) = listed else {
+                // The drive's folder itself unreadable: its removal fails there.
+                if !rel.as_os_str().is_empty() {
+                    out.push(rel);
+                }
+                continue;
+            };
+            for name in names {
+                let child = rel.join(name);
+                let abs = backing.join(&child);
+                match std::fs::symlink_metadata(&abs) {
+                    Ok(m) if m.is_dir() => folders.push(child),
+                    Ok(m) if m.is_file() => {
+                        let on_server = is_placeholder(&abs)
+                            || synced.get(child.as_path()).is_some_and(|e| {
+                                local::unchanged(&abs, e.size, e.mtime, e.file_id.as_deref())
+                            });
+                        if !on_server {
+                            out.push(child);
+                        }
+                    }
+                    _ => out.push(child),
+                }
+            }
+        }
+        out
+    }
 }
 
 /// A drive's freed nodes (Linux, Windows) evicted (`theca free`): each downloaded file
@@ -664,6 +802,9 @@ pub fn evictions<T>(mut files: Vec<Downloaded<T>>, limit: u64) -> Vec<T> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
+
     use super::*;
 
     /// A file edited after the caller saw it as synced isn't evicted: the
@@ -696,6 +837,341 @@ mod tests {
         };
         assert!(evict_synced(&path, &synced).unwrap());
         assert!(is_placeholder(&path));
+    }
+
+    /// A drive's removal on disk: a backing folder under `dir`, the journal
+    /// and the folder its edits go to, nothing synced yet.
+    #[cfg(target_os = "linux")]
+    fn removal(dir: &Path) -> Removal {
+        std::fs::create_dir_all(dir.join("backing")).unwrap();
+        Removal {
+            pair: 1,
+            library: uuid::Uuid::nil(),
+            journal: dir.join("drives/1.removal"),
+            mount: dir.join("mount"),
+            backing: dir.join("backing"),
+            aside: dir.join("aside"),
+            account: None,
+            synced: Vec::new(),
+        }
+    }
+
+    /// A file written below the backing folder, and recorded as the server
+    /// has it.
+    #[cfg(target_os = "linux")]
+    fn synced_file(removal: &mut Removal, rel: &str, content: &str) {
+        let path = removal.backing.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        removal.synced.push(Synced {
+            path: rel.into(),
+            size: meta.len() as i64,
+            mtime: local::mtime(&meta),
+            file_id: local::file_id(&path),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn placeholder_file(removal: &Removal, rel: &str) {
+        let file = std::fs::File::create_new(removal.backing.join(rel)).unwrap();
+        placeholder::write(&file, 1000).unwrap();
+    }
+
+    /// What the server has as it is here goes with the folder, a placeholder
+    /// too, and nothing is kept of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removal_deletes_what_the_server_has_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = removal(dir.path());
+        synced_file(&mut r, "a.txt", "synced");
+        synced_file(&mut r, "sub/b.txt", "synced too");
+        placeholder_file(&r, "p.bin");
+        r.begin().unwrap();
+        assert_eq!(r.finish().unwrap(), 0);
+        assert!(!r.backing.exists());
+        assert!(!r.journal.exists());
+        assert!(!r.aside.exists(), "nothing kept");
+    }
+
+    /// Everything else is moved out, never deleted: a file changed since it
+    /// was synced, a new one (in a folder too), an ignored name, a link, a
+    /// folder it can't read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removal_moves_aside_what_the_server_lacks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = removal(dir.path());
+        synced_file(&mut r, "kept.txt", "synced");
+        synced_file(&mut r, "changed.txt", "synced");
+        std::fs::write(r.backing.join("changed.txt"), "edited, and longer").unwrap();
+        // The same size, a later time: the fingerprint's mtime tells.
+        synced_file(&mut r, "same.txt", "synced");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(r.backing.join("same.txt"), "SYNCED").unwrap();
+        std::fs::write(r.backing.join("new.txt"), "new").unwrap();
+        std::fs::create_dir_all(r.backing.join("sub/deeper")).unwrap();
+        std::fs::write(r.backing.join("sub/deeper/new.txt"), "new below").unwrap();
+        std::fs::create_dir_all(r.backing.join("node_modules")).unwrap();
+        std::fs::write(r.backing.join("node_modules/x.js"), "ignored folder").unwrap();
+        std::fs::write(r.backing.join(".DS_Store"), "ignored name").unwrap();
+        std::os::unix::fs::symlink("kept.txt", r.backing.join("link")).unwrap();
+        std::fs::create_dir_all(r.backing.join("locked")).unwrap();
+        std::fs::write(r.backing.join("locked/f.txt"), "unreadable folder").unwrap();
+        std::fs::set_permissions(
+            r.backing.join("locked"),
+            // Not readable, but movable (a folder with no mode at all can't
+            // be renamed to another parent).
+            std::fs::Permissions::from_mode(0o300),
+        )
+        .unwrap();
+        r.begin().unwrap();
+        let moved = r.finish();
+        // Given back, wherever it is, so the test's folder can be deleted.
+        for folder in [r.backing.join("locked"), r.aside.join("locked")] {
+            let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755));
+        }
+        assert_eq!(moved.unwrap(), 8);
+        let read = |rel: &str| std::fs::read_to_string(r.aside.join(rel)).unwrap();
+        assert_eq!(read("changed.txt"), "edited, and longer");
+        assert_eq!(read("same.txt"), "SYNCED");
+        assert_eq!(read("new.txt"), "new");
+        assert_eq!(read("sub/deeper/new.txt"), "new below");
+        assert_eq!(read("node_modules/x.js"), "ignored folder");
+        assert_eq!(read(".DS_Store"), "ignored name");
+        assert_eq!(read("locked/f.txt"), "unreadable folder");
+        assert!(r.aside.join("link").is_symlink());
+        assert!(!r.aside.join("kept.txt").exists(), "what the server has");
+        assert!(!r.backing.exists());
+    }
+
+    /// The case of theca/computer#53: a file saved after the removal began
+    /// (a new one, an edit of a synced one) is moved out, not deleted with
+    /// the folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_saved_after_the_removal_began_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = removal(dir.path());
+        synced_file(&mut r, "a.txt", "synced");
+        synced_file(&mut r, "b.txt", "synced");
+        r.begin().unwrap();
+        // The pair is out of the state, the drive still served: a program
+        // saves into it.
+        std::fs::write(r.backing.join("a.txt"), "edited meanwhile").unwrap();
+        std::fs::write(r.backing.join("saved.txt"), "made meanwhile").unwrap();
+        assert_eq!(r.finish().unwrap(), 2);
+        let read = |rel: &str| std::fs::read_to_string(r.aside.join(rel)).unwrap();
+        assert_eq!(read("a.txt"), "edited meanwhile");
+        assert_eq!(read("saved.txt"), "made meanwhile");
+        assert!(!r.aside.join("b.txt").exists());
+    }
+
+    /// A removal handed over is finished by the process that serves the
+    /// drive, which withdraws it first, whether or not an account's engine
+    /// runs for it (a signed-out account has none): nothing is answered for
+    /// the drive once its files are moved, and the last one ends the mount.
+    /// Nothing ever reads the mount here: a process calling into the mount it
+    /// serves can't be killed (theca/computer#1).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finishing_a_removal_withdraws_its_drive_first() {
+        if !fuse::available() || !Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut r = removal(dir.path());
+        r.pair = 7;
+        r.backing = dir.path().join("drives/7");
+        r.journal = dir.path().join("drives/7.removal");
+        std::fs::create_dir_all(&r.backing).unwrap();
+        std::fs::write(r.backing.join("edit.txt"), "not uploaded").unwrap();
+        let pair = state::Pair {
+            id: 7,
+            account: 1,
+            library: uuid::Uuid::nil(),
+            root: uuid::Uuid::nil(),
+            library_name: "Docs".into(),
+            path: r.backing.clone(),
+            root_file_id: None,
+            position: None,
+            position_event: None,
+            paused: false,
+            stop: None,
+            writable: true,
+            activity: "waiting".into(),
+            error: None,
+            synced_at: None,
+            mode: state::Mode::Drive,
+        };
+        let drives = Drives::default();
+        drives
+            .list(&pair, &dir.path().join("theca-drives/Docs"))
+            .unwrap();
+        assert!(drives.mounted() && drives.busy(7).is_some(), "listed");
+        r.begin().unwrap();
+        assert!(finish_removals(&state, Some(&drives), Duration::ZERO));
+        assert!(drives.busy(7).is_none(), "the drive is still listed");
+        assert!(!drives.mounted(), "the last drive left the mount up");
+        assert!(r.aside.join("edit.txt").exists());
+        assert!(!r.backing.exists() && !r.journal.exists());
+    }
+
+    /// A removal finished by the engine's process (handed over, or left by a
+    /// crash) says what it kept and where, to its account; nothing kept says
+    /// nothing; one that can't be finished stays, and says so by its result.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_finished_removal_tells_what_it_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut r = removal(dir.path());
+        // Its account is gone (`remove-account`): the notice is nobody's, not
+        // lost on the foreign key.
+        r.account = Some(99);
+        synced_file(&mut r, "a.txt", "synced");
+        std::fs::write(r.backing.join("edit.txt"), "not uploaded").unwrap();
+        std::fs::write(r.backing.join("other.txt"), "not uploaded either").unwrap();
+        r.begin().unwrap();
+        assert!(removals_waiting(&state, Duration::ZERO));
+        assert!(finish_removals(&state, None, Duration::ZERO));
+        assert!(!removals_waiting(&state, Duration::ZERO));
+        let said: Vec<String> = state
+            .notices()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.message)
+            .collect();
+        assert_eq!(
+            said,
+            [format!(
+                "A removed drive had 2 files the server didn't have: kept in {}",
+                r.aside.display()
+            )]
+        );
+
+        // Nothing kept, nothing said.
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut r = removal(dir.path());
+        synced_file(&mut r, "a.txt", "synced");
+        r.begin().unwrap();
+        assert!(finish_removals(&state, None, Duration::ZERO));
+        assert!(state.notices().unwrap().is_empty());
+
+        // A file already where an edit goes: not finished, the journal stays
+        // for the next try, the edit where it was.
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(&dir.path().join("state.sqlite")).unwrap();
+        let r = removal(dir.path());
+        std::fs::create_dir_all(&r.aside).unwrap();
+        std::fs::write(r.aside.join("a.txt"), "from before").unwrap();
+        std::fs::write(r.backing.join("a.txt"), "from now").unwrap();
+        r.begin().unwrap();
+        assert!(!finish_removals(&state, None, Duration::ZERO));
+        assert!(removals_waiting(&state, Duration::ZERO));
+        assert_eq!(read_to_string(&r.backing.join("a.txt")), "from now");
+        // The user was told the files go to the aside folder: told they don't.
+        let said = state.notices().unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].level, "error");
+        assert!(
+            said[0].message.contains("couldn't be moved out")
+                && said[0].message.contains(&r.backing.display().to_string()),
+            "{}",
+            said[0].message
+        );
+    }
+
+    /// The engine's process takes up a journal only once it is a moment old:
+    /// one a process writes to finish it itself (no engine on the state) is
+    /// never met halfway.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_journal_just_written_is_left_to_its_remover() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut r = removal(dir.path());
+        synced_file(&mut r, "a.txt", "synced");
+        std::fs::write(r.backing.join("edit.txt"), "not uploaded").unwrap();
+        r.begin().unwrap();
+        assert!(!removals_waiting(&state, HANDED_OVER_AFTER));
+        assert!(finish_removals(&state, None, HANDED_OVER_AFTER));
+        assert!(r.backing.exists(), "touched before its time");
+        // Written a while ago (a handed-over removal, or a crash's): taken up.
+        let old = std::time::SystemTime::now() - HANDED_OVER_AFTER * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&r.journal)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(removals_waiting(&state, HANDED_OVER_AFTER));
+        assert!(finish_removals(&state, None, HANDED_OVER_AFTER));
+        assert!(!r.backing.exists());
+        assert!(r.aside.join("edit.txt").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_to_string(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A journal of 1.6.x (a list of files to keep, nothing synced) is
+    /// finished the cautious way: every file but a placeholder is moved out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_1_6_journal_moves_every_file_but_the_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = removal(dir.path());
+        std::fs::write(r.backing.join("a.txt"), "was synced").unwrap();
+        std::fs::write(r.backing.join("b.txt"), "was an edit").unwrap();
+        placeholder_file(&r, "p.bin");
+        let old = serde_json::json!({
+            "pair": 1,
+            "library": uuid::Uuid::nil(),
+            "journal": r.journal,
+            "mount": r.mount,
+            "backing": r.backing,
+            "aside": r.aside,
+            "waiting": ["b.txt"],
+        });
+        std::fs::create_dir_all(r.journal.parent().unwrap()).unwrap();
+        std::fs::write(&r.journal, old.to_string()).unwrap();
+        let read: Removal = serde_json::from_slice(&std::fs::read(&r.journal).unwrap()).unwrap();
+        assert_eq!(read.finish().unwrap(), 2);
+        assert!(r.aside.join("a.txt").exists());
+        assert!(r.aside.join("b.txt").exists());
+        assert!(!r.aside.join("p.bin").exists());
+        assert!(!r.backing.exists() && !r.journal.exists());
+    }
+
+    /// A file already where an edit goes (an earlier removal of the same
+    /// library) is never written over: the removal stops there, the edit
+    /// stays in its folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removal_never_replaces_a_file_already_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = removal(dir.path());
+        std::fs::create_dir_all(&r.aside).unwrap();
+        std::fs::write(r.aside.join("a.txt"), "from before").unwrap();
+        std::fs::write(r.backing.join("a.txt"), "from now").unwrap();
+        r.begin().unwrap();
+        let refused = r.finish().unwrap_err();
+        assert!(refused.to_string().contains("not moved out"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(r.aside.join("a.txt")).unwrap(),
+            "from before"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.backing.join("a.txt")).unwrap(),
+            "from now"
+        );
+        assert!(r.journal.exists(), "finished by the next start");
     }
 
     fn file(file: &'static str, size: u64, used: i64) -> Downloaded<&'static str> {

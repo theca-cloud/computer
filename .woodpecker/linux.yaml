@@ -5,13 +5,16 @@
 # the dev this workflow mirrors once its checks pass.
 when:
   - event: push
+    # A release pushes prod, dev and the tag, all on one commit: the tag's run tests it,
+    # so prod is never tested on its own, nor the version commit coming back into dev.
+    branch:
+      exclude: prod
     # Nothing built or tested changed: docs, repo housekeeping.
     path:
-      exclude: ["**/*.md", "LICENSE", ".gitignore", "cliff.toml"]
-  # prod and the version tags, whatever changed: Woodpecker can't reuse a
-  # commit's earlier run, and release.yaml waits on this one.
-  - event: push
-    branch: prod
+      exclude: ["**/*.md", "LICENSE", ".gitignore", "cliff.toml", "scripts/release.sh"]
+    evaluate: 'not (trim(CI_COMMIT_MESSAGE) matches "^[0-9]+[.][0-9]+[.][0-9]+$")'
+  # The version tags, whatever changed: Woodpecker can't reuse a commit's earlier run,
+  # and release.yaml waits on this one.
   - event: tag
     ref: refs/tags/[0-9]*
   - event: manual
@@ -68,12 +71,12 @@ services:
       - until python -c "import socket; socket.create_connection(('glitchtip-postgres', 5432), 2)" 2>/dev/null; do sleep 1; done
       - exec ./bin/start.sh
 
-# Built and pushed by scripts/ci-image.sh; tag = the Rust version in
-# rust-toolchain.toml. Rust, Node, WebKitGTK and the app's test tools.
+# The shared CI image for Tauri apps (pascal/ci-tauri): Rust, Node, cargo-deny, WebKitGTK and
+# the app's test tools. A step installs and downloads nothing; rust-toolchain.toml and
+# ui/.nvmrc are its versions and move with its tag, in one commit.
 variables:
   - &image
-    image: git.pband.ch/theca/ci-computer:1.98.0
-    pull: true
+    image: git.pband.ch/pascal/ci-tauri:0.1.0
     environment:
       DATABASE_URL: postgres://theca:theca@postgres:5432/theca
       GLITCHTIP_URL: http://glitchtip:8000
@@ -81,16 +84,16 @@ variables:
       THECA_TEST_GLITCHTIP: "1"
 
 steps:
-  # Licenses and advisories: no build, so it runs alongside the others.
-  - name: deny
+  # Licenses and advisories, first: every other step waits for it.
+  - name: audit
     <<: *image
     depends_on: []
     commands:
-      - scripts/ci.sh deny
+      - scripts/ci.sh audit
 
   - name: lint
     <<: *image
-    depends_on: []
+    depends_on: [audit]
     commands:
       - scripts/ci.sh lint
 
@@ -115,7 +118,7 @@ steps:
   # repository's own deploy key, with write access to its GitHub mirror only.
   - name: mirror
     image: alpine/git:v2.54.0
-    depends_on: [deny, lint, test, app]
+    depends_on: [audit, lint, test, app]
     when:
       - event: push
         branch: dev

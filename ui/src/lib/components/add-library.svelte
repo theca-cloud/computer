@@ -97,9 +97,10 @@
 							{/if}
 						</span>
 						<div class="flex flex-wrap items-center justify-between gap-2">
-							<div class="flex items-center gap-1.5" title={unavailable ?? m.drive_hint()}>
+							<div class="flex items-center gap-1.5">
 								<Switch
 									id="drive-{library.id}"
+									aria-describedby="add-drive-note"
 									aria-label={m.drive_library({ library: library.name })}
 									disabled={unavailable !== null}
 									bind:checked={
@@ -132,6 +133,10 @@
 					</li>
 				{/each}
 			</ul>
+			<!-- What a Drive is, or why it is off here: shown, and what the switches are described by. -->
+			<p id="add-drive-note" class="text-xs text-muted-foreground">
+				{m.drive()}: {unavailable ?? m.drive_hint()}
+			</p>
 		{:else}
 			<p class="text-muted-foreground">{m.libraries_none()}</p>
 		{/if}
