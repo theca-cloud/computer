@@ -4,7 +4,7 @@
 //! entry per account, named by a random ID its row keeps (`Password::Keychain`),
 //! under the app's identifier: two states on one computer never share one.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 
 use keyring_core::{CredentialStore, Entry, Error};
 
@@ -39,19 +39,55 @@ pub fn new_secret() -> String {
 }
 
 pub fn store(secret: &str, password: &str) -> Result<()> {
-    entry(secret)?.set_password(password).map_err(error)
+    let (secret, password) = (secret.to_owned(), password.to_owned());
+    on_one_thread(move || entry(&secret)?.set_password(&password).map_err(error))
 }
 
 pub fn read(secret: &str) -> Result<String> {
-    entry(secret)?.get_password().map_err(error)
+    let secret = secret.to_owned();
+    on_one_thread(move || entry(&secret)?.get_password().map_err(error))
 }
 
 /// Deletes an entry; one already gone is fine.
 pub fn delete(secret: &str) -> Result<()> {
-    match entry(secret)?.delete_credential() {
+    let secret = secret.to_owned();
+    on_one_thread(move || match entry(&secret)?.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         Err(e) => Err(error(e)),
-    }
+    })
+}
+
+/// Runs a keychain call on the one thread every call goes through. Windows'
+/// Credential Manager loses updates when calls on different entries overlap:
+/// a password just stored can read as missing, a deleted one can stay
+/// (windows-native-keyring-store#20), which signed a test's fresh login out
+/// (theca/computer#76, #139). That crate's fix (a named mutex per user, its
+/// PR #21) is not released yet; this one covers our process only. One thread
+/// also makes the default store's check-then-set in `entry` safe.
+fn on_one_thread<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    type Call = Box<dyn FnOnce() + Send>;
+    static CALLS: OnceLock<Option<mpsc::Sender<Call>>> = OnceLock::new();
+    let calls = CALLS.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<Call>();
+        std::thread::Builder::new()
+            .name("keychain".into())
+            .spawn(move || receive.into_iter().for_each(|call| call()))
+            .ok()
+            .map(|_| send)
+    });
+    let gone = || KeychainError::Unreachable("the keychain's thread is gone".into());
+    let (done, result) = mpsc::sync_channel(1);
+    calls
+        .as_ref()
+        .ok_or_else(gone)?
+        .send(Box::new(move || {
+            let _ = done.send(call());
+        }))
+        .map_err(|_| gone())?;
+    // A call that panicked drops `done`: the error, not a hang.
+    result.recv().map_err(|_| gone())?
 }
 
 /// An in-memory keychain for this process (tests): set before any entry is
