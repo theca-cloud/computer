@@ -1024,6 +1024,22 @@ async fn a_pair_gets_its_marker() {
     assert!(!w.remote(&w.library).await.contains_key(".theca-pair"));
 }
 
+/// A marker deleted while the engine runs is not written back before its next
+/// start: a user's `rm -rf` of the folder would meet it between its files and
+/// its `rmdir` ("Directory not empty").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_deleted_while_the_engine_runs_stays_deleted() {
+    let w = world().await;
+    let a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    std::fs::remove_file(a.path(".theca-pair")).unwrap();
+    // A round ran after the deletion: y.txt went up in it.
+    a.write("y.txt", "y");
+    w.converge(&[&a]).await;
+    assert_eq!(marker_of(&a), local::Marker::Missing);
+}
+
 /// A pair added with no engine running (`theca add` without the app) has its
 /// marker at once, not at some later round.
 #[tokio::test(flavor = "multi_thread")]

@@ -369,8 +369,9 @@ struct Follower {
     stopped_at: HashMap<i64, (Option<String>, Instant)>,
     /// How long a stopped pair's memo holds before it is looked at again.
     recheck: Duration,
-    /// Pairs whose marker couldn't be written (a read-only folder), said once.
-    unmarked: HashSet<i64>,
+    /// Pairs whose marker was looked at since this engine started: once each,
+    /// never again while it runs.
+    marked: HashSet<i64>,
     /// Set when the process stops: no round starts, a running one ends.
     stopping: watch::Receiver<bool>,
     /// Cancels the round's transfers when it stops.
@@ -518,7 +519,7 @@ async fn follow(
         materializing: Default::default(),
         stopped_at: HashMap::new(),
         recheck: handle.recheck,
-        unmarked: HashSet::new(),
+        marked: HashSet::new(),
         stopping: shutdown.clone(),
         cancel,
         #[cfg(any(target_os = "linux", windows))]
@@ -1979,10 +1980,14 @@ impl Follower {
 
     /// The pair's marker written in its folder when it isn't there or isn't
     /// its own (a pair from before markers, one the user deleted it from, a
-    /// folder copied from another pair's), once the root check passed. A folder
-    /// that can't take it (read-only) goes on without, said once.
+    /// folder copied from another pair's), once the root check passed: **once
+    /// for each pair while this engine runs**, never again. It is for the next
+    /// start, a reboot's: written back at each round it would meet a user's
+    /// `rm -rf` of the folder between its files and its `rmdir` ("Directory not
+    /// empty"). A folder that can't take it (read-only) goes on without, said
+    /// once (once is all it is tried).
     fn mark(&mut self, p: &Pair) -> Result<(), StateError> {
-        if !local::carries_marker(p.mode) {
+        if !local::carries_marker(p.mode) || !self.marked.insert(p.id) {
             return Ok(());
         }
         let Some(uuid) = self.state.pair_uuid(p.id)? else {
@@ -1992,14 +1997,9 @@ impl Follower {
             return Ok(());
         }
         match local::write_marker(&p.path, uuid) {
-            Ok(()) => {
-                self.unmarked.remove(&p.id);
-                tracing::info!(pair = p.id, path = %p.path.display(), "marker written");
-            }
+            Ok(()) => tracing::info!(pair = p.id, path = %p.path.display(), "marker written"),
             Err(e) => {
-                if self.unmarked.insert(p.id) {
-                    tracing::info!(pair = p.id, path = %p.path.display(), "no marker written: {e}");
-                }
+                tracing::info!(pair = p.id, path = %p.path.display(), "no marker written: {e}");
             }
         }
         Ok(())
