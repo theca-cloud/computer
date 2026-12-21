@@ -407,12 +407,19 @@ jobs:
   # The Store refuses an installer URL that redirects, and GitHub's assets
   # always do: it downloads the one packages.theca.rs serves, which exists
   # once chapter.li's pull.sh ran by hand. The job waits for it.
+  # On Windows: msstore keeps the client secret in the OS's credential store,
+  # which on Linux is libsecret, with no keyring daemon on a runner, so
+  # `reconfigure` failed there ("Ops, something doesn't seem to be right!", the
+  # 1.7.0 run; msstore-cli#30). Microsoft runs it on Windows only.
   store:
     if: github.ref_type == 'tag' && vars.STORE_LISTED == 'true'
     needs: release
-    runs-on: ubuntu-24.04
+    runs-on: windows-2025
     environment: channels
     timeout-minutes: 200
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7.0.1
       - name: The installer on packages.theca.rs
@@ -431,14 +438,15 @@ jobs:
       # msstore v0.4.4 by its checksum, as komac: the action that installs it
       # (microsoft-store-apppublisher) downloads it and checks nothing, in the
       # job that holds the Store's secrets. The archive holds the binary and
-      # its libraries: all of it goes on the PATH.
+      # its libraries: all of it goes on the PATH. Unpacked by Windows' own tar
+      # (bsdtar), as ci/postgres.sh: the runner has no unzip.
       - name: msstore
         run: |
-          curl -fsSL --retry 3 -o msstore.tar.gz https://github.com/microsoft/msstore-cli/releases/download/v0.4.4/MSStoreCLI-linux-x64.tar.gz
-          echo "8c1283643530afede36d935c532e252dd69240d30432775794ad1598bce3c162  msstore.tar.gz" | sha256sum -c --quiet -
+          curl -fsSL --retry 3 -o msstore.zip https://github.com/microsoft/msstore-cli/releases/download/v0.4.4/MSStoreCLI-win-x64.zip
+          echo "d288a324541dc68244a683eb5b6445e9239bb47d1e6acf5cca4d1476017f1447  msstore.zip" | sha256sum -c --quiet -
           mkdir "$RUNNER_TEMP/msstore"
-          tar -xzf msstore.tar.gz -C "$RUNNER_TEMP/msstore"
-          echo "$RUNNER_TEMP/msstore" >>"$GITHUB_PATH"
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf msstore.zip -C "$RUNNER_TEMP/msstore"
+          cygpath -w "$RUNNER_TEMP/msstore" >>"$GITHUB_PATH"
       - name: Submission
         env:
           STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
@@ -449,7 +457,8 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           url="https://packages.theca.rs/windows/$version/theca-$version-windows-x86_64.exe"
-          msstore reconfigure --tenantId "$STORE_TENANT_ID" --sellerId "$STORE_SELLER_ID" \
+          # --verbose: msstore otherwise hides why a configuration failed.
+          msstore reconfigure --verbose --tenantId "$STORE_TENANT_ID" --sellerId "$STORE_SELLER_ID" \
             --clientId "$STORE_CLIENT_ID" --clientSecret "$STORE_CLIENT_SECRET"
           msstore submission update "$STORE_PRODUCT_ID" \
             "{\"packages\":[{\"packageUrl\":\"$url\",\"languages\":[\"en\"],\"architectures\":[\"X64\"],\"isSilentInstall\":true,\"installerParameters\":\"/S\"}]}"
