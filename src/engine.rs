@@ -29,6 +29,12 @@ use crate::state::{
 /// A full scan even without any sign of change: watchers drop events.
 const FULL_SCAN: Duration = Duration::from_secs(3600);
 
+/// How long a pair stopped for its folder waits before its folder is looked at
+/// again when nothing there changed: what stopped it may have passed (a folder
+/// unreadable for a moment, a mount that failed at boot), and only a hand
+/// Resume would lift it.
+const RECHECK: Duration = Duration::from_secs(60);
+
 /// How often a running round says where its transfers stand to the window,
 /// and how often it writes that to the state (for `theca status`).
 const SAY_EVERY: Duration = Duration::from_millis(250);
@@ -80,6 +86,9 @@ pub struct Handle {
     /// mount, the one sync root, of the drives folder).
     #[cfg(any(target_os = "linux", windows))]
     pub drives: Arc<crate::drive::Drives>,
+    /// How soon a pair stopped for its folder is looked at again when nothing
+    /// there changed (`RECHECK`; the tests give theirs).
+    pub recheck: Duration,
 }
 
 impl Handle {
@@ -99,8 +108,22 @@ impl Default for Handle {
             provider: Arc::default(),
             #[cfg(any(target_os = "linux", windows))]
             drives: Arc::default(),
+            recheck: RECHECK,
         }
     }
+}
+
+/// Whether a pair stopped for its folder is looked at again: it is not known
+/// (the memo of what was at its path when last looked at), what is there has
+/// changed, or `recheck` has passed since (what stopped it may have passed by
+/// itself). The clock is given: the tests drive it.
+fn recheck_due(
+    memo: Option<&(Option<String>, Instant)>,
+    here: &Option<String>,
+    now: Instant,
+    recheck: Duration,
+) -> bool {
+    memo.is_none_or(|(seen, at)| seen != here || now.saturating_duration_since(*at) >= recheck)
 }
 
 /// What a library new to an account came to.
@@ -343,7 +366,11 @@ struct Follower {
     offered: Arc<std::sync::Mutex<HashMap<i64, Vec<Offer>>>>,
     /// Pairs stopped for their folder, and what was at its path when last
     /// checked: checked again once that changes (a remount's check scans).
-    stopped_at: HashMap<i64, Option<String>>,
+    stopped_at: HashMap<i64, (Option<String>, Instant)>,
+    /// How long a stopped pair's memo holds before it is looked at again.
+    recheck: Duration,
+    /// Pairs whose marker couldn't be written (a read-only folder), said once.
+    unmarked: HashSet<i64>,
     /// Set when the process stops: no round starts, a running one ends.
     stopping: watch::Receiver<bool>,
     /// Cancels the round's transfers when it stops.
@@ -490,6 +517,8 @@ async fn follow(
         #[cfg(target_os = "macos")]
         materializing: Default::default(),
         stopped_at: HashMap::new(),
+        recheck: handle.recheck,
+        unmarked: HashSet::new(),
         stopping: shutdown.clone(),
         cancel,
         #[cfg(any(target_os = "linux", windows))]
@@ -1157,9 +1186,27 @@ impl Follower {
         Ok(())
     }
 
+    /// What is at a pair's path, to tell whether it changed since it stopped:
+    /// its root's ID and, for a FUSE drive, what its own folder holds (emptied,
+    /// it mounts).
+    fn at_path(&self, p: &Pair) -> Result<Option<String>, StateError> {
+        let here = local::root_id(&p.path);
+        #[cfg(target_os = "linux")]
+        let here = match (p.mode, self.state.pair(p.id)?) {
+            (Mode::Drive, Some(own)) => Some(format!(
+                "{here:?} {:?}",
+                own.path.parent().and_then(drive::fuse::listing)
+            )),
+            _ => here,
+        };
+        Ok(here)
+    }
+
     fn stop(&mut self, p: &Pair, stop: Stop) -> Result<(), StateError> {
-        // Checked again for a resume once what is at its path changes.
-        self.stopped_at.insert(p.id, local::root_id(&p.path));
+        // Checked again for a resume once what is at its path changes, or
+        // after a while.
+        let here = self.at_path(p)?;
+        self.stopped_at.insert(p.id, (here, Instant::now()));
         if p.stop.as_ref() != Some(&stop) {
             let why = stop.reason();
             // Headless, the log is where it shows. What stops a pair is its folder or its
@@ -1541,21 +1588,23 @@ impl Follower {
                 self.stopped_at.remove(&p.id);
                 continue;
             }
-            let here = local::root_id(&p.path);
-            // A FUSE drive: also what its own folder holds (emptied, it mounts).
-            #[cfg(target_os = "linux")]
-            let here = match (p.mode, self.state.pair(p.id)?) {
-                (Mode::Drive, Some(own)) => Some(format!(
-                    "{here:?} {:?}",
-                    own.path.parent().and_then(drive::fuse::listing)
-                )),
-                _ => here,
-            };
-            if self.stopped_at.get(&p.id) == Some(&here) {
+            let here = self.at_path(&p)?;
+            // Looked at again once what is there changed, or after a while: a
+            // stop that passes by itself changes nothing there.
+            if !recheck_due(
+                self.stopped_at.get(&p.id),
+                &here,
+                Instant::now(),
+                self.recheck,
+            ) {
                 continue;
             }
-            self.stopped_at.insert(p.id, here);
-            if let Ok(back) = self.root(&p).await? {
+            self.stopped_at.insert(p.id, (here, Instant::now()));
+            // A folder that passes the root check but can't be listed would
+            // stop again at once: it stays stopped, and nothing is said.
+            if let Ok(back) = self.root(&p).await?
+                && (!local::carries_marker(p.mode) || std::fs::read_dir(&back.path).is_ok())
+            {
                 self.state.set_stopped(back.id, None)?;
                 self.state.notify(
                     Some(back.account),
@@ -1623,6 +1672,7 @@ impl Follower {
                 return Ok(());
             }
         };
+        self.mark(&p)?;
         if p.position.is_none() && !self.resync(&p).await? {
             return Ok(());
         }
@@ -1806,19 +1856,23 @@ impl Follower {
         // folder its sync root: never followed.
         #[cfg(target_os = "linux")]
         if p.mode == Mode::Drive {
-            return Ok(Err(format!(
-                "its files kept by Theca ({}) are missing or replaced",
-                p.path.display()
-            )));
+            return self.backing_root(p, here.as_deref());
         }
         #[cfg(windows)]
         if p.mode == Mode::Drive {
             return Ok(Err(format!("{} is missing or replaced", p.path.display())));
         }
-        tracing::debug!(pair = p.id, path = %p.path.display(), ?here, known = ?p.root_file_id,
+        // Its marker says it is this pair's folder, whatever device or inode it
+        // has now; a remount (the same inode on another device) is the fallback
+        // for a folder with none. Neither says its files are the ones synced.
+        let marked = match (local::carries_marker(p.mode), self.state.pair_uuid(p.id)?) {
+            (true, Some(uuid)) => local::marker(&p.path, uuid) == local::Marker::Matches,
+            _ => false,
+        };
+        tracing::debug!(pair = p.id, path = %p.path.display(), ?here, known = ?p.root_file_id, marked,
             held = ?self.roots.get(&p.id).map(filepath::FilePath::path), "root changed");
         if let (Some(here), Some(known)) = (&here, &p.root_file_id)
-            && local::remounted(known, here)
+            && local::moved_disk(known, here, marked)
             && p.path.is_dir()
         {
             let path = p.path.clone();
@@ -1828,14 +1882,10 @@ impl Follower {
                 && crate::plan::same_disk(&base, &scan)
             {
                 self.state.set_pair_path(p.id, &p.path, Some(here))?;
-                self.state.notify(
-                    Some(p.account),
-                    Some(p.id),
-                    "info",
-                    Some(&p.path.to_string_lossy()),
-                    "the disk was mounted again: followed",
-                    None,
-                )?;
+                // Said to the log, not the user: on a machine whose disks are
+                // numbered at each boot, it would be a notice at every start.
+                tracing::info!(pair = p.id, path = %p.path.display(), marked,
+                    "the folder's disk was mounted again: followed");
                 // Watched and held anew: the old ones were on the gone mount.
                 self.watchers.remove(&p.id);
                 self.roots.remove(&p.id);
@@ -1876,6 +1926,83 @@ impl Follower {
             return Ok(self.state.pair(p.id)?.ok_or_else(String::new));
         }
         Ok(Err(format!("{} is missing", p.path.display())))
+    }
+
+    /// A FUSE drive's backing folder, whose root ID isn't the one recorded
+    /// (`here`: its ID now, none when it is gone). It is Theca's own, in the
+    /// data folder beside the state: never the user's, never moved by them. Its
+    /// own marker, or the same inode on another device (the disk's numbers
+    /// change at a boot: NVMe, btrfs), is that folder, and nothing more is asked
+    /// of its files, an empty drive's included; a marker of another drive, or
+    /// anything else, stops it.
+    #[cfg(target_os = "linux")]
+    fn backing_root(
+        &mut self,
+        p: &Pair,
+        here: Option<&str>,
+    ) -> Result<Result<Pair, String>, StateError> {
+        let gone = || {
+            Ok(Err(format!(
+                "its files kept by Theca ({}) are missing or replaced",
+                p.path.display()
+            )))
+        };
+        let (Some(here), Some(stored), Some(uuid)) =
+            (here, self.state.pair(p.id)?, self.state.pair_uuid(p.id)?)
+        else {
+            return gone();
+        };
+        if !p.path.is_dir() {
+            return gone();
+        }
+        let marker = local::marker(&p.path, uuid);
+        let remounted = p
+            .root_file_id
+            .as_deref()
+            .is_some_and(|known| local::remounted(known, here));
+        if marker == local::Marker::Other || (marker == local::Marker::Missing && !remounted) {
+            return gone();
+        }
+        // The stored path is the mount's: only the folder's ID changes.
+        self.state.set_pair_path(p.id, &stored.path, Some(here))?;
+        tracing::info!(pair = p.id, path = %p.path.display(), ?marker,
+            "the drive's folder is on another device: followed");
+        // Held anew: the old handle was on the folder as it was numbered.
+        self.watchers.remove(&p.id);
+        self.roots.remove(&p.id);
+        Ok(self
+            .state
+            .pair(p.id)?
+            .map(|p| self.local_side(p))
+            .ok_or_else(String::new))
+    }
+
+    /// The pair's marker written in its folder when it isn't there or isn't
+    /// its own (a pair from before markers, one the user deleted it from, a
+    /// folder copied from another pair's), once the root check passed. A folder
+    /// that can't take it (read-only) goes on without, said once.
+    fn mark(&mut self, p: &Pair) -> Result<(), StateError> {
+        if !local::carries_marker(p.mode) {
+            return Ok(());
+        }
+        let Some(uuid) = self.state.pair_uuid(p.id)? else {
+            return Ok(());
+        };
+        if local::marker(&p.path, uuid) == local::Marker::Matches {
+            return Ok(());
+        }
+        match local::write_marker(&p.path, uuid) {
+            Ok(()) => {
+                self.unmarked.remove(&p.id);
+                tracing::info!(pair = p.id, path = %p.path.display(), "marker written");
+            }
+            Err(e) => {
+                if self.unmarked.insert(p.id) {
+                    tracing::info!(pair = p.id, path = %p.path.display(), "no marker written: {e}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lists the library's tree as its remote state (a reset, a lost state, a
@@ -2164,6 +2291,27 @@ fn open_dir(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pair stopped for its folder is looked at again when nothing is known of
+    /// it, when what is at its path changed, and once `recheck` has passed: not
+    /// before, whatever the clock's start (the tests give theirs).
+    #[test]
+    fn a_stopped_pair_is_looked_at_again_when_it_is_due() {
+        let (start, recheck) = (Instant::now(), Duration::from_secs(60));
+        let here = Some("1:2".to_owned());
+        let memo = (here.clone(), start);
+        let due = |memo, here: &Option<String>, after: u64| {
+            recheck_due(memo, here, start + Duration::from_secs(after), recheck)
+        };
+        assert!(due(None, &here, 0), "nothing known of it");
+        assert!(!due(Some(&memo), &here, 0));
+        assert!(!due(Some(&memo), &here, 59));
+        assert!(due(Some(&memo), &here, 60), "the delay passed");
+        assert!(due(Some(&memo), &Some("1:3".to_owned()), 0), "it changed");
+        assert!(due(Some(&memo), &None, 0), "it is gone");
+        // A clock that runs back is never due on its own.
+        assert!(!recheck_due(Some(&memo), &here, start, recheck));
+    }
 
     /// Watcher events below an ignored folder the last scan skipped start no
     /// round; one with any path elsewhere does, and so does any before a scan.

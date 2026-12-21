@@ -490,6 +490,10 @@ pub struct Device {
     pub account: Account,
     /// Its engine's handle (what it offers, a wake-up), kept across restarts.
     pub handle: Handle,
+    /// How soon its engine looks again at a pair stopped for its folder, when
+    /// nothing there changed (seconds, for a child engine): the engine's own
+    /// minute when none. Set before the next `restart`.
+    pub recheck: Option<Duration>,
     /// Its name, on its engine's log lines (every device's pair is 1).
     name: String,
     runs: Runs,
@@ -903,6 +907,7 @@ impl World {
             state_path,
             account,
             handle: Handle::default(),
+            recheck: None,
             name: name.into(),
             runs,
             stop,
@@ -1183,6 +1188,10 @@ impl Device {
                 .arg(&self.state_path)
                 .arg("run")
                 .env("RUST_LOG", "theca=debug")
+                .envs(
+                    self.recheck
+                        .map(|every| ("THECA_RECHECK", every.as_secs().to_string())),
+                )
                 .stdout(out)
                 .stderr(err);
         })
@@ -1194,7 +1203,10 @@ impl Device {
             return;
         }
         let path = self.state_path.clone();
-        let handle = self.handle.clone();
+        let mut handle = self.handle.clone();
+        if let Some(every) = self.recheck {
+            handle.recheck = every;
+        }
         // The engine's target: `RUST_LOG=theca=debug` shows it.
         let span = tracing::info_span!(target: "theca", "device", name = self.name);
         self.engine = Some(tokio::spawn(
@@ -1247,6 +1259,19 @@ impl Device {
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(&full, content).unwrap();
         settle(&full);
+    }
+}
+
+/// A folder's permissions put back when dropped (a failing test included), so
+/// that its temporary folder can be removed.
+#[cfg(unix)]
+pub struct Unlocked(pub PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unlocked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
     }
 }
 

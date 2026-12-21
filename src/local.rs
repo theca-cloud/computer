@@ -9,17 +9,103 @@ use std::path::{Path, PathBuf};
 
 use theca_common::ignore::{self as ignore_file, Ignores, Problem};
 use theca_common::name::is_ignored;
+use uuid::Uuid;
 
 /// What a download writes before moving it into place.
 pub const PART_SUFFIX: &str = ".theca-part";
+
+/// The file a pair's folder (a Linux drive's backing folder too) holds, by which
+/// the app knows it is that pair's folder, whatever device or inode it has now
+/// (wiki: Sync client, The root check). Never synced (`skipped`), never shown in a
+/// drive.
+pub const MARKER: &str = ".theca-pair";
 
 /// A name as the server compares it (NFC, then PostgreSQL's `lower()`): two
 /// local names with the same key can't both be synced.
 pub use theca_common::name::key;
 
-/// Names the scan skips: what operating systems leave, unfinished downloads.
+/// Names the scan skips: what operating systems leave, unfinished downloads,
+/// the pair's marker.
 pub fn skipped(name: &str) -> bool {
-    is_ignored(name) || is_part(name)
+    is_ignored(name) || is_part(name) || name == MARKER
+}
+
+/// What a folder's marker says about a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    /// There is none.
+    Missing,
+    /// It is this pair's.
+    Matches,
+    /// Another pair's, or not a file we can read: it says nothing about this one.
+    Other,
+}
+
+/// The marker's one line.
+fn marker_line(pair: Uuid) -> String {
+    format!("theca pair {pair}")
+}
+
+/// A folder's marker, read as the pair's: never read through a link, nor past
+/// what a marker's size is (a file of the user's of that name).
+pub fn marker(folder: &Path, pair: Uuid) -> Marker {
+    let path = folder.join(MARKER);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Marker::Missing,
+        Ok(meta) if meta.is_file() && meta.len() <= 256 => match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim() == marker_line(pair) => Marker::Matches,
+            _ => Marker::Other,
+        },
+        _ => Marker::Other,
+    }
+}
+
+/// The pair's marker written in its folder: whole or not at all (a part file
+/// the scan skips, then moved into place), hidden on Windows. Never over a
+/// link or a folder.
+pub fn write_marker(folder: &Path, pair: Uuid) -> io::Result<()> {
+    use std::io::Write;
+    let path = folder.join(MARKER);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!("{} isn't a file", path.display())));
+    }
+    // A name nobody can guess, made new: another user of a shared folder can't
+    // have left a link there for the write to follow (as downloads' part files).
+    let random = Uuid::new_v4().as_u128() as u32;
+    let part = folder.join(format!(".{MARKER}.{random:08x}{PART_SUFFIX}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_ATTRIBUTE_HIDDEN
+        options.attributes(0x2);
+    }
+    let written = options
+        .open(&part)
+        .and_then(|mut file| {
+            writeln!(file, "{}", marker_line(pair))?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&part, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+/// The pair's marker deleted, when it is that pair's (a pair removed).
+pub fn remove_marker(folder: &Path, pair: Uuid) {
+    if marker(folder, pair) == Marker::Matches {
+        let _ = std::fs::remove_file(folder.join(MARKER));
+    }
+}
+
+/// Whether a pair's folder carries a marker: every sync pair, and a Linux
+/// drive's backing folder (a Windows drive's folder is a sync root whose
+/// volume keeps its identity, and a Mac's is the system's).
+pub fn carries_marker(mode: crate::state::Mode) -> bool {
+    mode == crate::state::Mode::Sync || cfg!(target_os = "linux")
 }
 
 /// A download's part file, as named (`.<name>.<8 hex>.theca-part`): never a
@@ -298,6 +384,23 @@ pub fn remounted(known: &str, now: &str) -> bool {
     }
 }
 
+/// Whether a sync pair's folder, its root ID (`device:inode`) not the recorded
+/// one, may be the same folder on another disk: the same inode on another
+/// device (a disk numbered afresh), or, its marker the pair's, another device
+/// altogether. Never on the same device: a folder there with other inodes is
+/// another folder (a hard-linked snapshot shares its files' inodes with the
+/// original, and hard links don't cross devices). Its files must still vouch.
+pub fn moved_disk(known: &str, now: &str, marked: bool) -> bool {
+    // Windows' IDs are `serial:index`: a volume serial stays with its volume.
+    if cfg!(windows) {
+        return false;
+    }
+    match (known.split_once(':'), now.split_once(':')) {
+        (Some((d1, i1)), Some((d2, i2))) => d1 != d2 && (marked || i1 == i2),
+        _ => false,
+    }
+}
+
 /// The local path of `steps` below `root`: each a name as the server spells
 /// it, and the file ID the base has for it. Found as the plan claims (`plan.rs`,
 /// `match_local`): among the spellings of the name on disk (NFC/NFD, case),
@@ -361,6 +464,140 @@ pub fn unchanged(path: &Path, size: i64, mtime: i64, id: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A marker is read as the pair's, another's, or missing; written whole
+    /// (nothing left beside it), and its name is skipped at every level.
+    #[test]
+    fn a_marker_is_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, other) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(marker(dir.path(), mine), Marker::Missing);
+        write_marker(dir.path(), mine).unwrap();
+        assert_eq!(marker(dir.path(), mine), Marker::Matches);
+        assert_eq!(marker(dir.path(), other), Marker::Other);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(MARKER)).unwrap(),
+            format!("theca pair {mine}\n")
+        );
+        // Over another's, and nothing else made.
+        write_marker(dir.path(), other).unwrap();
+        assert_eq!(marker(dir.path(), other), Marker::Matches);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [MARKER]);
+        // Only its owner's is deleted.
+        remove_marker(dir.path(), mine);
+        assert_eq!(marker(dir.path(), other), Marker::Matches);
+        remove_marker(dir.path(), other);
+        assert_eq!(marker(dir.path(), other), Marker::Missing);
+    }
+
+    /// Never through a link (it could point anywhere), nor over a folder; what
+    /// isn't a marker's shape is another's, whatever it holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_is_never_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pair, target) = (Uuid::now_v7(), dir.path().join("target"));
+        std::fs::write(&target, "mine").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(MARKER)).unwrap();
+        assert!(write_marker(dir.path(), pair).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+        assert_eq!(marker(dir.path(), pair), Marker::Other);
+        std::fs::remove_file(dir.path().join(MARKER)).unwrap();
+        std::fs::create_dir(dir.path().join(MARKER)).unwrap();
+        assert!(write_marker(dir.path(), pair).is_err());
+        assert_eq!(marker(dir.path(), pair), Marker::Other);
+        std::fs::remove_dir(dir.path().join(MARKER)).unwrap();
+        std::fs::write(dir.path().join(MARKER), vec![b'x'; 10_000]).unwrap();
+        assert_eq!(marker(dir.path(), pair), Marker::Other);
+    }
+
+    /// A folder that may be the pair's on another disk: another device with the
+    /// same inode, or with its marker; never the same device (a hard-linked
+    /// snapshot shares inodes), nor a Windows volume.
+    #[test]
+    fn a_folder_moved_to_another_disk_is_told_from_a_copy_on_the_same_one() {
+        let moved = moved_disk;
+        let unix = !cfg!(windows);
+        assert_eq!(moved("1:5", "2:5", false), unix, "numbered afresh");
+        assert_eq!(moved("1:5", "2:9", true), unix, "marked, another disk");
+        assert!(!moved("1:5", "2:9", false), "nothing says it is the folder");
+        assert!(!moved("1:5", "1:9", true), "same device, other inode");
+        assert!(!moved("1:5", "1:5", true), "the same: nothing moved");
+        assert!(!moved("nonsense", "2:5", true));
+    }
+
+    /// A link planted where the part file used to be named (the process's id,
+    /// which anyone can read) is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_is_never_written_through_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pair, target) = (Uuid::now_v7(), dir.path().join("target"));
+        std::fs::write(&target, "the user's").unwrap();
+        let old_name = format!(".{MARKER}.{:08x}{PART_SUFFIX}", std::process::id());
+        std::os::unix::fs::symlink(&target, dir.path().join(old_name)).unwrap();
+        write_marker(dir.path(), pair).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "the user's");
+        assert_eq!(marker(dir.path(), pair), Marker::Matches);
+    }
+
+    /// A folder that can't be written to says so (the engine goes on without).
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_takes_no_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anywhere: the test means nothing there.
+        let root = std::fs::File::create(dir.path().join("probe")).is_ok();
+        let written = write_marker(dir.path(), Uuid::now_v7());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        assert!(written.is_err());
+        assert!(!dir.path().join(MARKER).exists());
+    }
+
+    /// The marker is never scanned, at the root or below, so it is never
+    /// uploaded, and what the server has under that name is never trashed.
+    #[test]
+    fn the_scan_skips_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        write_marker(dir.path(), Uuid::now_v7()).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d").join(MARKER), "x").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let found: Vec<_> = scan(dir.path())
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.display())
+            .collect();
+        assert_eq!(found, ["a.txt", "d"]);
+        assert!(skipped(MARKER));
+        assert!(!skipped("x.theca-pair"));
+    }
+
+    /// Windows: hidden, and written again over itself (a hidden file refuses a
+    /// plain truncating open).
+    #[cfg(windows)]
+    #[test]
+    fn the_marker_is_hidden_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Uuid::now_v7();
+        for _ in 0..2 {
+            write_marker(dir.path(), pair).unwrap();
+            let meta = std::fs::metadata(dir.path().join(MARKER)).unwrap();
+            assert_ne!(meta.file_attributes() & 0x2, 0, "hidden");
+        }
+        assert_eq!(marker(dir.path(), pair), Marker::Matches);
+    }
 
     #[test]
     fn keys_ignore_case_and_normalization() {

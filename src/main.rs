@@ -89,6 +89,19 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// The engine's handle: its re-check delay is `THECA_RECHECK` (seconds, hidden:
+/// the tests' child engines, which no field reaches) when it is set.
+fn engine_handle() -> Handle {
+    let mut handle = Handle::default();
+    if let Some(secs) = std::env::var("THECA_RECHECK")
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+    {
+        handle.recheck = std::time::Duration::from_secs(secs);
+    }
+    handle
+}
+
 /// `theca service`'s two commands (Windows).
 #[cfg(windows)]
 #[derive(Subcommand)]
@@ -859,7 +872,7 @@ async fn command(cli: Cli) -> Result<()> {
                 stop_signal().await;
                 std::process::exit(130);
             });
-            engine::run(path, Handle::default(), stopped).await?;
+            engine::run(path, engine_handle(), stopped).await?;
             // Updated: the new release in this process's place, the engine
             // stopped.
             #[cfg(feature = "self-update")]
@@ -944,7 +957,7 @@ fn service_body(
     // The usage report (it says it is run by a service).
     theca::stats::set_service();
     runtime.spawn(theca::stats::keep_reporting(path.clone(), stopped.clone()));
-    let ran = runtime.block_on(engine::run(path, Handle::default(), stopped));
+    let ran = runtime.block_on(engine::run(path, engine_handle(), stopped));
     drop(lock);
     if let Err(e) = ran {
         tracing::error!("the engine stopped: {e}");

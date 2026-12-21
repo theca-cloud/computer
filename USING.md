@@ -120,6 +120,10 @@ It syncs like any other file, so every device follows it, and the web app and We
 
 One limitation: an ignore file arriving after the files it names (a copy still in progress, or a move from another disk) lets those that came first be uploaded. A move within the same disk is fine. More, with examples: [theca.rs/features](https://theca.rs/features#ignored-files).
 
+## The marker in a synced folder
+
+Each synced folder holds a small hidden file, `.theca-pair`, by which Theca knows it is the folder it syncs even when its disk has another number (after a restart, or an external disk plugged in elsewhere). It is never uploaded, and a drive never shows it. If you delete it, Theca writes it again; a folder it can't write to is synced without one. Don't copy it with a folder to make another synced folder: it names one library on one computer. (A Linux drive keeps its own beside its files in `drives/`.)
+
 ## Drives
 
 A library can be a **drive** instead of a synced folder: your file manager shows all of it, a file is downloaded when you open it, and downloads are kept within a limit, the least recently used freed first. Tick **Drive** beside a library when adding it, or `theca add <library> --drive`.

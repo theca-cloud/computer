@@ -490,8 +490,10 @@ fn time(sec: i64, nsec: i64) -> SystemTime {
     }
 }
 
+/// What the mount never shows: unfinished downloads, the drive's marker.
 fn hidden(name: &OsStr) -> bool {
-    name.to_string_lossy().ends_with(PART_SUFFIX)
+    let name = name.to_string_lossy();
+    name.ends_with(PART_SUFFIX) || name == local::MARKER
 }
 
 impl Shared {

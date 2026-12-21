@@ -988,6 +988,375 @@ async fn a_remounted_disk_that_changed_stops() {
     );
 }
 
+/// The pair's root, recorded as another device and another inode (a folder
+/// copied or restored on another disk: nothing of its numbers is the old).
+#[cfg(unix)]
+fn renumber(a: &Device) {
+    let pair = a.pair();
+    a.state()
+        .set_pair_path(pair.id, &pair.path, Some("424242:999999999"))
+        .unwrap();
+}
+
+/// The pair's uuid, which its marker holds.
+fn uuid_of(a: &Device) -> Uuid {
+    a.state().pair_uuid(a.pair().id).unwrap().unwrap()
+}
+
+/// What the pair's marker says about it now.
+fn marker_of(a: &Device) -> local::Marker {
+    local::marker(&a.pair().path, uuid_of(a))
+}
+
+/// A pair's folder holds its marker, with the pair's uuid and nothing else,
+/// and the library never gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_gets_its_marker() {
+    let w = world().await;
+    let a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    assert_eq!(marker_of(&a), local::Marker::Matches);
+    assert_eq!(
+        std::fs::read_to_string(a.path(".theca-pair")).unwrap(),
+        format!("theca pair {}\n", uuid_of(&a))
+    );
+    assert!(!w.remote(&w.library).await.contains_key(".theca-pair"));
+}
+
+/// A pair added with no engine running (`theca add` without the app) has its
+/// marker at once, not at some later round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_has_its_marker_as_soon_as_it_is_added() {
+    let w = world().await;
+    let a = w.device_for("a", &w.library, false).await;
+    assert_eq!(marker_of(&a), local::Marker::Matches);
+}
+
+/// A marker deleted (or never there: a pair from before markers) is written
+/// again once the folder passes the root check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_marker_comes_back() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    std::fs::remove_file(a.path(".theca-pair")).unwrap();
+    a.restart();
+    eventually("the marker is back", || async {
+        marker_of(&a) == local::Marker::Matches
+    })
+    .await;
+    assert!(a.pair().stop.is_none());
+}
+
+/// A file of that name on the server (an old client's upload of its marker)
+/// is neither downloaded over the marker nor deleted by this pair, and what is
+/// here is never uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_marker_is_never_uploaded_nor_downloaded() {
+    let w = world().await;
+    // Its marker old enough for a round to act on it (the engine waits for a
+    // file written in the last two seconds), as one left by an earlier run.
+    let mut a = w.device_for("a", &w.library, false).await;
+    settle(&a.path(".theca-pair"));
+    a.restart();
+    a.write("x.txt", "x");
+    w.upload(&w.library, ".theca-pair", b"from an old client")
+        .await;
+    // Rounds run one after another: the one that brings last.txt began after
+    // the one that saw .theca-pair ended.
+    w.upload(&w.library, "after.txt", b"after").await;
+    eventually("after.txt downloaded", || async {
+        a.path("after.txt").exists()
+    })
+    .await;
+    w.upload(&w.library, "last.txt", b"last").await;
+    eventually("last.txt downloaded", || async {
+        a.path("last.txt").exists()
+    })
+    .await;
+    assert_eq!(marker_of(&a), local::Marker::Matches);
+    let remote = w.remote(&w.library).await;
+    assert_eq!(
+        remote.keys().map(String::as_str).collect::<Vec<_>>(),
+        [".theca-pair", "after.txt", "last.txt", "x.txt"],
+        "nothing added on the server, nothing deleted"
+    );
+    assert_eq!(
+        remote[".theca-pair"].as_deref(),
+        Some(&b"from an old client"[..])
+    );
+    let mut here: Vec<String> = std::fs::read_dir(&a.folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    here.sort();
+    assert_eq!(
+        here,
+        [".theca-pair", "after.txt", "last.txt", "x.txt"],
+        "no copy of the marker beside it"
+    );
+}
+
+/// A folder whose device and inode both changed (copied, restored, a new
+/// disk) is followed when its marker is the pair's and its files vouch.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_folder_whose_inode_changed_goes_on() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    renumber(&a);
+    a.restart();
+    a.write("y.txt", "y");
+    w.converge(&[&a]).await;
+    let pair = a.pair();
+    assert!(pair.stop.is_none(), "{:?}", pair.stop);
+    assert!(
+        !pair.root_file_id.unwrap().starts_with("424242:"),
+        "its numbers recorded again"
+    );
+}
+
+/// The marker says whose folder it is, not what is in it: a file of the base
+/// changed meanwhile, and the pair stops.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matching_marker_on_another_disk_still_needs_its_files() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    renumber(&a);
+    a.write("x.txt", "edited elsewhere");
+    a.restart();
+    eventually("stopped", || async {
+        a.pair()
+            .stop
+            .is_some_and(|s| s.reason().contains("doesn't match"))
+    })
+    .await;
+    assert_eq!(
+        w.remote(&w.library).await["x.txt"].as_deref(),
+        Some(&b"x"[..])
+    );
+}
+
+/// A marker of another pair (a folder copied from one) vouches for nothing:
+/// where the folder is the one recorded, it is written over; where its numbers
+/// changed too, the pair stops as it did before markers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_of_another_pair_is_no_marker() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    let other = format!("theca pair {}\n", Uuid::now_v7());
+    std::fs::write(a.path(".theca-pair"), &other).unwrap();
+    a.restart();
+    eventually("its own marker written over", || async {
+        marker_of(&a) == local::Marker::Matches
+    })
+    .await;
+    a.stop().await;
+    std::fs::write(a.path(".theca-pair"), &other).unwrap();
+    renumber(&a);
+    a.restart();
+    eventually("stopped", || async { a.pair().stopped_for_its_folder() }).await;
+    assert_eq!(
+        std::fs::read_to_string(a.path(".theca-pair")).unwrap(),
+        other,
+        "not claimed"
+    );
+}
+
+/// A folder that can't take a marker (something else is at its name) syncs
+/// on the root check of before markers, and says nothing to the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_that_cannot_take_a_marker_syncs_without_one() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    std::fs::remove_file(a.path(".theca-pair")).unwrap();
+    std::fs::create_dir(a.path(".theca-pair")).unwrap();
+    a.restart();
+    a.write("y.txt", "y");
+    w.converge(&[&a]).await;
+    assert!(a.path(".theca-pair").is_dir(), "left alone");
+    assert!(a.pair().stop.is_none());
+    assert_eq!(a.notices(), Vec::<String>::new());
+}
+
+/// Locating the same folder after a remount keeps the base (the marker and its
+/// files vouch for it), and writes the marker again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn locate_of_the_same_folder_remounted_keeps_the_base() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    renumber(&a);
+    std::fs::remove_file(a.path(".theca-pair")).unwrap();
+    // No marker and another inode: nothing vouches by itself.
+    let state = a.state();
+    let pair = a.pair();
+    assert_eq!(
+        theca::ops::locate(&state, &pair, &pair.path, false).unwrap(),
+        theca::ops::Located::Different
+    );
+    let before = state.entries(pair.id).unwrap().len();
+    // The marker back (a backup of the folder with it), the files as synced.
+    local::write_marker(&pair.path, uuid_of(&a)).unwrap();
+    assert_eq!(
+        theca::ops::locate(&state, &pair, &pair.path, false).unwrap(),
+        theca::ops::Located::Moved
+    );
+    assert_eq!(state.entries(pair.id).unwrap().len(), before, "base kept");
+    assert_eq!(marker_of(&a), local::Marker::Matches);
+}
+
+/// A folder restored from an old backup carries the marker with stale files:
+/// locating it merges, as any other folder (nothing trashed on the server),
+/// and the marker is the pair's again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn locate_of_a_restored_backup_merges() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    renumber(&a);
+    a.write("x.txt", "an older version, restored");
+    let state = a.state();
+    let pair = a.pair();
+    assert_eq!(
+        theca::ops::locate(&state, &pair, &pair.path, false).unwrap(),
+        theca::ops::Located::Different
+    );
+    // Merged into a folder with none of ours (another disk's, the marker lost):
+    // it is the pair's folder from now on.
+    std::fs::remove_file(a.path(".theca-pair")).unwrap();
+    theca::ops::locate(&state, &pair, &pair.path, true).unwrap();
+    assert!(state.entries(pair.id).unwrap().is_empty(), "base forgotten");
+    assert_eq!(marker_of(&a), local::Marker::Matches);
+    assert!(
+        w.admin
+            .library_trash(w.library.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Removing a pair takes its marker with it: a pair's folder emptied of what
+/// was synced is removed, and one whose files are kept holds none of ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_pair_removes_its_marker() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    let (state, pair) = (a.state(), a.pair());
+    assert!(a.path(".theca-pair").exists());
+    theca::ops::remove(&state, &pair, true).unwrap();
+    assert!(!pair.path.exists(), "the folder went with its files");
+
+    let mut b = w.device("b").await;
+    b.write("y.txt", "y");
+    w.converge(&[&b]).await;
+    b.stop().await;
+    let (state, pair) = (b.state(), b.pair());
+    theca::ops::remove(&state, &pair, false).unwrap();
+    assert!(b.path("y.txt").exists(), "kept");
+    assert!(!b.path(".theca-pair").exists());
+}
+
+/// A snapshot made of hard links shares its files' inodes with the original, and
+/// its marker comes with it: swapped in for the folder while Theca is stopped, it
+/// is not the folder (a file made since is missing from it, and would be taken
+/// for deleted and trashed on the server). Hard links never cross devices: a
+/// folder on the same device with other inodes is another folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_linked_snapshot_of_the_folder_is_not_the_folder() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    let snapshot = a.folder.with_file_name("snapshot");
+    std::fs::create_dir(&snapshot).unwrap();
+    for name in ["x.txt", ".theca-pair"] {
+        std::fs::hard_link(a.path(name), snapshot.join(name)).unwrap();
+    }
+    a.restart();
+    a.write("y.txt", "made after the snapshot");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    std::fs::rename(&a.folder, a.folder.with_file_name("live")).unwrap();
+    std::fs::rename(&snapshot, &a.folder).unwrap();
+    let (state, pair) = (a.state(), a.pair());
+    assert_eq!(
+        theca::ops::locate(&state, &pair, &a.folder, false).unwrap(),
+        theca::ops::Located::Different,
+        "locate doesn't keep the base for it either"
+    );
+    a.restart();
+    eventually("stopped", || async { a.pair().stopped_for_its_folder() }).await;
+    assert!(
+        w.remote(&w.library).await.contains_key("y.txt"),
+        "nothing taken for deleted"
+    );
+}
+
+/// A folder unreadable for a moment stops its pair ("can't be read"); nothing
+/// at its path changes when it can be read again, and the pair resumes by itself
+/// once the engine looks again (theca/computer#177), where only a hand Resume
+/// lifted it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_unreadable_for_a_moment_resumes() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.recheck = Some(std::time::Duration::from_secs(1));
+    a.write("x.txt", "x");
+    w.converge(&[&a]).await;
+    a.stop().await;
+    let _unlock = Unlocked(a.folder.clone());
+    std::fs::set_permissions(&a.folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads anywhere: the test means nothing there (Woodpecker's steps run
+    // as root: it is run by a developer's machine and GitHub's runners).
+    if std::fs::read_dir(&a.folder).is_ok() {
+        eprintln!("skipped: this user reads a folder of mode 000 (root)");
+        return;
+    }
+    a.restart();
+    eventually("stopped, unreadable", || async {
+        a.pair()
+            .stop
+            .is_some_and(|s| s.reason().contains("can't be read"))
+    })
+    .await;
+    std::fs::set_permissions(&a.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    eventually("resumed by itself", || async { a.pair().stop.is_none() }).await;
+    a.write("y.txt", "y");
+    w.converge(&[&a]).await;
+}
+
 /// A disk image attached at a folder, detached when dropped (a failing test
 /// included).
 #[cfg(target_os = "macos")]
