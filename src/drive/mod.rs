@@ -593,6 +593,10 @@ impl Removal {
                 continue;
             };
             for name in names {
+                // The drive's own marker: deleted with the folder, never an edit.
+                if rel.as_os_str().is_empty() && name == local::MARKER {
+                    continue;
+                }
                 let child = rel.join(name);
                 let abs = backing.join(&child);
                 match std::fs::symlink_metadata(&abs) {

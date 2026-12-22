@@ -82,6 +82,13 @@ variables:
       GLITCHTIP_URL: http://glitchtip:8000
       # The error reports' tests fail, not skip, without it
       THECA_TEST_GLITCHTIP: "1"
+    # The agents' shared compiler cache and cargo registry, where the image looks
+    # for them (SCCACHE_DIR, CARGO_HOME), as the other Rust repos mount them
+    # (perso/infrastructure#14): most of a run is the build. The repo is trusted for
+    # volumes (assumed from theca/computer#175: the first run shows it).
+    volumes:
+      - ci-sccache:/sccache
+      - ci-cargo-registry:/usr/local/cargo/registry
 
 steps:
   # Licenses and advisories, first: every other step waits for it.

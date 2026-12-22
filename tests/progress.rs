@@ -194,6 +194,10 @@ async fn a_row_an_earlier_engine_left_is_gone_when_the_next_starts() {
         .unwrap();
     assert!(a.progress().is_some(), "the row is there to begin with");
     a.restart();
-    w.converge(&[&a]).await;
-    assert_eq!(a.progress(), None);
+    // Not `converge`: the folders already match, so it may return before the
+    // new engine has started.
+    eventually("the new engine cleared the row", || async {
+        a.progress().is_none()
+    })
+    .await;
 }

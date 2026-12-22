@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.0] - 2026-12-22
+
+### Features
+
+- **sync**: A reboot or a passing error no longer stops a pair or a drive for good
+
+### Fixes
+
+- **ci**: The Microsoft Store job runs on Windows
+- **test**: A progress row left by an earlier engine is awaited, not read after converge
+- **sync**: A pair's marker is written once while the engine runs, not at each round
+
 ## [1.7.0] - 2026-12-20
 
 ### Features

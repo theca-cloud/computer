@@ -1316,3 +1316,333 @@ async fn an_open_is_a_use() {
     .await;
     d.stop().await;
 }
+
+/// A Linux drive's backing folder holds its marker, like a sync pair's, and the
+/// mount never shows it: not in a listing, not to a lookup.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_drive_doesnt_show_its_marker() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    let uuid = d.state().pair_uuid(d.pair().id).unwrap().unwrap();
+    eventually("its marker in the backing folder", || async {
+        theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    let through_the_mount = folder.clone();
+    let (names, lookup) = in_drive("the mount's raw listing", move || {
+        let names: Vec<String> = std::fs::read_dir(&through_the_mount)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let lookup = std::fs::symlink_metadata(through_the_mount.join(".theca-pair"));
+        (names, lookup.map_err(|e| e.kind()))
+    })
+    .await;
+    assert!(names.contains(&"a.txt".to_owned()), "{names:?}");
+    assert!(!names.contains(&".theca-pair".to_owned()), "{names:?}");
+    assert_eq!(lookup.unwrap_err(), std::io::ErrorKind::NotFound);
+}
+
+/// A drive removed doesn't hand its marker back as an edit not uploaded.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_drive_leaves_no_marker_behind() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    let uuid = d.state().pair_uuid(d.pair().id).unwrap().unwrap();
+    eventually("listed, marked", || async {
+        listed(&folder).await.contains("a.txt")
+            && theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    d.stop().await;
+    let kept = theca::ops::remove(&d.state(), &d.pair(), false).unwrap();
+    assert_eq!(kept, theca::ops::Removed::Done(0));
+    assert!(
+        !d.account
+            .default_folder
+            .join("Docs (not uploaded)")
+            .exists()
+    );
+    assert!(!backing.exists());
+}
+
+/// Waits until the drive is mounted: its folder exists in the drives folder
+/// only then, and an engine stopped before it is mounted is killed, not ended.
+#[cfg(target_os = "linux")]
+async fn mounted(folder: &Path) {
+    eventually("mounted", || async {
+        let folder = folder.to_owned();
+        in_drive("the drive's folder looked up", move || folder.exists()).await
+    })
+    .await;
+}
+
+/// A drive's backing folder recorded as it was on another disk: the same inode
+/// under another device number (a reboot renumbers NVMe partitions), or
+/// numbers that share nothing with the folder's (a copy, a restored backup).
+#[cfg(target_os = "linux")]
+fn on_another_disk(d: &Device, same_inode: bool) {
+    let pair = d.pair();
+    let known = pair.root_file_id.clone().unwrap();
+    let (_, inode) = known.rsplit_once(':').unwrap();
+    let id = if same_inode {
+        format!("424242:{inode}")
+    } else {
+        "424242:999999999".to_owned()
+    };
+    d.state()
+        .set_pair_path(pair.id, &pair.path, Some(&id))
+        .unwrap();
+}
+
+/// A drive's backing folder under another device number (theca/computer#176):
+/// its marker says it is the drive's, and it goes on with what it had
+/// downloaded, nothing fetched again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remounted_drive_goes_on() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    let opened = folder.join("a.txt");
+    assert_eq!(
+        in_drive("a file opened", move || std::fs::read_to_string(opened))
+            .await
+            .unwrap(),
+        "hello"
+    );
+    d.stop().await;
+    on_another_disk(&d, true);
+    d.restart();
+    // A file arriving shows a round ran on the folder, not only a start.
+    s.write("b.txt", "world");
+    eventually("b.txt listed", || async {
+        listed(&folder).await.contains("b.txt")
+    })
+    .await;
+    let pair = d.pair();
+    assert!(pair.stop.is_none(), "{:?}", pair.stop);
+    assert!(
+        !pair.root_file_id.unwrap().starts_with("424242:"),
+        "its numbers recorded again"
+    );
+    assert!(!is_placeholder(&backing.join("a.txt")), "still downloaded");
+    assert_eq!(read(&backing.join("a.txt")), "hello");
+    d.stop().await;
+}
+
+/// Its marker is enough where the folder's numbers share nothing with the
+/// recorded (a data folder copied to a new disk, restored with the state).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_whose_inode_changed_goes_on_by_its_marker() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+    on_another_disk(&d, false);
+    d.restart();
+    s.write("b.txt", "world");
+    eventually("b.txt listed", || async {
+        listed(&folder).await.contains("b.txt")
+    })
+    .await;
+    assert!(d.pair().stop.is_none(), "{:?}", d.pair().stop);
+    assert_eq!(read(&backing.join(".theca-pair")).lines().count(), 1);
+    d.stop().await;
+}
+
+/// A drive 1.6.2 or 1.7.0 stopped for its folder's device number (its stop
+/// recorded, no marker in the folder) resumes by itself with this version,
+/// and gets its marker.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_stopped_by_1_7_resumes() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+    std::fs::remove_file(backing.join(".theca-pair")).unwrap();
+    on_another_disk(&d, true);
+    let stop = theca::state::Stop::Folder(format!(
+        "its files kept by Theca ({}) are missing or replaced",
+        backing.display()
+    ));
+    d.state().set_stopped(d.pair().id, Some(&stop)).unwrap();
+    d.restart();
+    let uuid = d.state().pair_uuid(d.pair().id).unwrap().unwrap();
+    eventually("resumed, marked", || async {
+        d.pair().stop.is_none()
+            && theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+}
+
+/// A drive with nothing synced has no file to vouch for its folder: it goes on
+/// all the same, its own folder under another device number.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_remounted_drive_goes_on() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let mut d = w.drive("drive").await;
+    let backing = d.backing();
+    let uuid = d.state().pair_uuid(d.pair().id).unwrap().unwrap();
+    eventually("marked", || async {
+        theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    mounted(&d.folder).await;
+    d.stop().await;
+    std::fs::remove_file(backing.join(".theca-pair")).unwrap();
+    on_another_disk(&d, true);
+    d.restart();
+    eventually("marked again, running", || async {
+        d.pair().stop.is_none()
+            && theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    d.stop().await;
+}
+
+/// What isn't this drive's folder stops it, as before: a marker of another
+/// drive, and a folder with no marker whose inode changed too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_with_another_marker_stops() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let mut d = w.drive("drive").await;
+    let backing = d.backing();
+    let uuid = d.state().pair_uuid(d.pair().id).unwrap().unwrap();
+    eventually("marked", || async {
+        theca::local::marker(&backing, uuid) == theca::local::Marker::Matches
+    })
+    .await;
+    mounted(&d.folder).await;
+    d.stop().await;
+    // Another drive's marker, though the inode is the one recorded.
+    let other = format!("theca pair {}\n", uuid::Uuid::now_v7());
+    std::fs::write(backing.join(".theca-pair"), &other).unwrap();
+    on_another_disk(&d, true);
+    d.restart();
+    eventually("stopped", || async { d.pair().stopped_for_its_folder() }).await;
+    assert_eq!(read(&backing.join(".theca-pair")), other, "not claimed");
+    d.stop().await;
+    // No marker, and nothing of the numbers is the folder's.
+    std::fs::remove_file(backing.join(".theca-pair")).unwrap();
+    on_another_disk(&d, false);
+    d.state().set_stopped(d.pair().id, None).unwrap();
+    d.restart();
+    eventually("stopped again", || async {
+        d.pair().stopped_for_its_folder()
+    })
+    .await;
+    assert!(!backing.join(".theca-pair").exists());
+    d.stop().await;
+}
+
+/// A drive's backing folder unreadable for a moment stops it, and it goes on by
+/// itself once the engine looks again (theca/computer#177): the same stop as a
+/// mount that failed at boot, which no test can make on demand.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_unreadable_for_a_moment_resumes() {
+    use std::os::unix::fs::PermissionsExt;
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    s.write("a.txt", "hello");
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    d.recheck = Some(std::time::Duration::from_secs(1));
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+    let _unlock = Unlocked(backing.clone());
+    std::fs::set_permissions(&backing, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads anywhere: the test means nothing there (Woodpecker's steps run
+    // as root: it is run by a developer's machine and GitHub's runners).
+    if std::fs::read_dir(&backing).is_ok() {
+        eprintln!("skipped: this user reads a folder of mode 000 (root)");
+        return;
+    }
+    d.restart();
+    eventually("stopped, unreadable", || async {
+        d.pair()
+            .stop
+            .is_some_and(|s| s.reason().contains("can't be read"))
+    })
+    .await;
+    std::fs::set_permissions(&backing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    eventually("resumed by itself", || async { d.pair().stop.is_none() }).await;
+    eventually("listed again", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    d.stop().await;
+}

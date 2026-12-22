@@ -497,6 +497,14 @@ fn add_local(
         Mode::Drive => unreachable!("added above, or refused"),
     };
     state.set_pair_path(pair.id, &pair.path, local::root_id(root).as_deref())?;
+    // Its folder known by the pair's marker from now on (a folder that can't
+    // take one goes on without: the engine tries again, and says so once).
+    if local::carries_marker(mode)
+        && let Some(uuid) = state.pair_uuid(pair.id)?
+        && let Err(e) = local::write_marker(root, uuid)
+    {
+        tracing::info!(pair = pair.id, path = %root.display(), "no marker written: {e}");
+    }
     Ok(pair)
 }
 
@@ -988,7 +996,12 @@ pub fn remove(state: &State, pair: &Pair, delete_files: bool) -> Result<Removed>
     // The pair out of the state first: an engine running meanwhile, or the
     // next start after a crash, would take the deletions for the user's.
     let entries = state.entries(pair.id)?;
+    let uuid = state.pair_uuid(pair.id)?;
     state.remove_pair(pair)?;
+    // Its marker goes, the files kept or not: nothing is that pair's anymore.
+    if let Some(uuid) = uuid {
+        local::remove_marker(&pair.path, uuid);
+    }
     let kept = if delete_files {
         delete_synced_files(pair, &entries)
     } else {
@@ -1181,7 +1194,23 @@ pub fn locate(state: &State, pair: &Pair, path: &Path, confirm: bool) -> Result<
     }
     check_path(state, path, Some(pair.id))?;
     let id = local::root_id(path);
-    let same = id.is_some() && id == pair.root_file_id;
+    let uuid = state.pair_uuid(pair.id)?;
+    // The same folder: the one recorded, or one on another disk (the pair's
+    // marker, or the recorded inode, on another device: `local::moved_disk`)
+    // whose files vouch for it. A folder only a marker vouches for is stale, and
+    // merges.
+    let marked = uuid.is_some_and(|u| local::marker(path, u) == local::Marker::Matches);
+    let moved = pair
+        .root_file_id
+        .as_deref()
+        .zip(id.as_deref())
+        .is_some_and(|(known, here)| local::moved_disk(known, here, marked));
+    let same = id.is_some()
+        && (id == pair.root_file_id
+            || (moved && {
+                let base = state.entries(pair.id)?;
+                local::scan(path).is_ok_and(|scan| crate::plan::same_disk(&base, &scan))
+            }));
     if !same && !confirm {
         return Ok(Located::Different);
     }
@@ -1190,6 +1219,12 @@ pub fn locate(state: &State, pair: &Pair, path: &Path, confirm: bool) -> Result<
     }
     state.set_pair_path(pair.id, path, id.as_deref())?;
     state.set_stopped(pair.id, None)?;
+    // Known by its marker from now on, whatever happened to the old one.
+    if let Some(uuid) = uuid
+        && let Err(e) = local::write_marker(path, uuid)
+    {
+        tracing::info!(pair = pair.id, path = %path.display(), "no marker written: {e}");
+    }
     Ok(Located::Moved)
 }
 

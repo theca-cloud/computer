@@ -334,8 +334,11 @@ async fn the_folder_followed_or_stopped() {
     .await;
 
     // As `rm -rf`: the files, then the folder; a round runs in between.
+    // (The pair's hidden marker too: `rm -rf` leaves nothing, and the engine
+    // doesn't write it back while it runs.)
     std::fs::remove_file(moved.join("x.txt")).unwrap();
     std::fs::remove_file(moved.join("after.txt")).unwrap();
+    std::fs::remove_file(moved.join(".theca-pair")).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     std::fs::remove_dir(&moved).unwrap();
     eventually("stopped", || async { a.pair().stop.is_some() }).await;
