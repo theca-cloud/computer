@@ -7,7 +7,7 @@
 | Woodpecker, `.woodpecker/linux.yaml` (the CI server's Docker agents) | `scripts/ci.sh` on Linux amd64: deny, lint, the tests, the app driven through its window | every push, any branch |
 | the same workflow, its `mirror` step | `dev` force-pushed to `theca-cloud/computer` on GitHub | on `dev`, once those checks passed |
 | GitHub, `.github/workflows/test.yml` | `scripts/ci.sh lint` and `test` on `macos-15`, `windows-2025`, `ubuntu-22.04-arm` | every `dev` reaching GitHub; by hand |
-| Woodpecker, `.woodpecker/release.yaml` | `prod` pushed as GitHub's `main`, with the version tag | the tag `scripts/release.sh` creates, once `linux.yaml` passed on it |
+| Woodpecker, `.woodpecker/release.yaml` | `prod` pushed as GitHub's `main`, with the version tag, then the tag made on Gitea | the version commit on `prod`, once `linux.yaml` passed on it |
 | GitHub, `.github/workflows/release.yml` | the tests (`test.yml`), then the packages on five runners (`ci/package.sh`), then the GitHub release | that tag; by hand, without releasing |
 
 Feature branches never reach GitHub. GitHub's standard runners are free for public
@@ -66,7 +66,7 @@ ssh-keygen -t ed25519 -N '' -C woodpecker-computer -f /tmp/computer-mirror
 # Or on GitHub: theca-cloud/computer → Settings → Deploy keys, "Allow write access".
 gh repo deploy-key add /tmp/computer-mirror.pub -R theca-cloud/computer --allow-write --title woodpecker
 woodpecker-cli repo secret add --repository theca/computer --name github_deploy_key \
-  --value "$(cat /tmp/computer-mirror)" --event push --event tag
+  --value "$(cat /tmp/computer-mirror)" --event push
 rm /tmp/computer-mirror /tmp/computer-mirror.pub
 ```
 

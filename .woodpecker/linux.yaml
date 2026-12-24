@@ -1,32 +1,39 @@
-# The checks on Linux (amd64, the server's agents), on every push to any branch
-# when something built or tested changed; manual runs always. Each step is a
-# part of scripts/ci.sh, so a red step says what failed. macOS, Windows and
-# Linux arm64 are tested on GitHub (ADR 0005, .github/workflows/test.yml), from
-# the dev this workflow mirrors once its checks pass.
+# The checks on Linux (amd64, the server's agents). A release pushes prod and dev together on
+# one commit, named as the version (`1.2.3`), and starts ONE pipeline, prod's: dev ignores a
+# version commit, prod runs only for one. No `tag` or `release` trigger, here or in a step:
+# the tag that release.yaml creates once it has mirrored the release would start a second run.
+# Elsewhere, every push when something built or tested changed; manual runs always.
+# release.yaml depends on this workflow, and depends_on only links workflows of the same run.
+# Each step is a part of scripts/ci.sh, so a red step says what failed. macOS, Windows and
+# Linux arm64 are tested on GitHub (ADR 0005, .github/workflows/test.yml), from the dev this
+# workflow mirrors once its checks pass.
 when:
+  # dev, and any other branch but prod, when something built or tested changed.
   - event: push
-    # A release pushes prod, dev and the tag, all on one commit: the tag's run tests it,
-    # so prod is never tested on its own, nor the version commit coming back into dev.
     branch:
       exclude: prod
     # Nothing built or tested changed: docs, repo housekeeping.
     path:
       exclude: ["**/*.md", "LICENSE", ".gitignore", "cliff.toml", "scripts/release.sh"]
     evaluate: 'not (trim(CI_COMMIT_MESSAGE) matches "^[0-9]+[.][0-9]+[.][0-9]+$")'
-  # The version tags, whatever changed: Woodpecker can't reuse a commit's earlier run,
-  # and release.yaml waits on this one.
-  - event: tag
-    ref: refs/tags/[0-9]*
+  # prod, for a release only, whatever changed. An ordinary commit on prod (a hotfix before
+  # its release) starts nothing.
+  - event: push
+    branch: prod
+    evaluate: 'trim(CI_COMMIT_MESSAGE) matches "^[0-9]+[.][0-9]+[.][0-9]+$"'
   - event: manual
 
 # The mirror pushes to GitHub, which refuses a shallow or partial clone. The
-# clone plugin the server trusts with credentials.
+# clone plugin the server trusts with credentials. The tags: the guard of released
+# client states (scripts/ci.sh lint) compares with the last one, and a step has no
+# credentials to fetch them.
 clone:
   git:
     image: woodpeckerci/plugin-git:2.11.0
     settings:
       partial: false
       depth: 0
+      tags: true
 
 services:
   # The end-to-end tests' databases: one per test, on this server.
