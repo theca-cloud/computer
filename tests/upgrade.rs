@@ -75,8 +75,22 @@ fn every_release_state_reads_back() {
     for release in releases {
         let (dir, path, manifest) = copy_of(&release);
         let was = version(&path);
+        // Every drive's counter before, which the one counter starts past.
+        let highest: i64 = if was < 5 {
+            0
+        } else {
+            Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM pair", [], |r| r.get(0))
+                .unwrap()
+        };
         let state = State::open(&path).unwrap_or_else(|e| panic!("{}: {e}", release.display()));
         assert_eq!(schema(&path), expected, "{}", release.display());
+        assert!(
+            state.drive_counter().unwrap() >= highest,
+            "{}",
+            release.display()
+        );
         // The notices a state older than version 6 holds are all kept, none
         // of them a feed's (the column came with that version).
         if was < 6 {

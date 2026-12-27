@@ -528,6 +528,8 @@ pub(crate) fn ensure_mac_domain(state: &State) -> Result<PathBuf> {
                 format!("macOS refused the drives: {e}")
             })
         })?;
+        // A domain just made knows no drive.
+        state.hide_drives()?;
     }
     Ok(
         theca_fileprovider::host::folder(&domain).unwrap_or_else(|_| {
