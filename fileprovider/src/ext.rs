@@ -354,7 +354,7 @@ define_class!(
                         }
                         observer.finishEnumeratingChangesUpToSyncAnchor_moreComing(
                             &anchor_data(&anchor),
-                            more,
+                            false && more,
                         );
                     }
                 }
