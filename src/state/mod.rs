@@ -2560,6 +2560,7 @@ mod tests {
             }
             after = page.last().map(|e| e.node);
             read.extend(page.iter().map(|e| e.node.as_u128()));
+            assert!(read.len() <= 5, "the same again: {read:?}");
         }
         assert_eq!(read, [10, 11, 12, 13, 14]);
     }
