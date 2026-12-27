@@ -15,6 +15,14 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant, via zbus 5 (Tauri plugins)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names, via zbus 5 (Tauri plugins)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, via zbus 5 (Tauri plugins)" },
+    # zbus 5: a D-Bus message with an unknown header field or flag makes it
+    # stop reading until the program restarts. A vulnerability, accepted: denial
+    # of service only, Linux only, and on the user's own session bus, where
+    # whoever can send it would normally run programs as that user anyway. The
+    # latest Tauri plugins require zbus 5, which has no fix; the keychain store
+    # could move now, but not before it's tried on saved passwords. All four
+    # zbus entries go with theca/computer#201.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5, via the keychain store and Tauri plugins (#201)" },
     # chrono: unmaintained, every version, no known vulnerability; used here
     # and by core's crates. Goes once a core release drops it (theca/core#33).
     { id = "RUSTSEC-2026-0543", reason = "chrono, ours and core's (theca/core#33)" },
