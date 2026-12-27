@@ -283,9 +283,11 @@ define_class!(
             let asked = Request::List {
                 domain: c.domain.clone(),
                 container: c.id.clone(),
+                page: None,
+                limit: None,
             };
             match ipc::ask(&asked) {
-                Ok(Reply::Items { items: list }) => {
+                Ok(Reply::Items { items: list, .. }) => {
                     // SAFETY: protocol calls with valid arguments.
                     unsafe {
                         observer.didEnumerateItems(&items(list));
@@ -318,12 +320,14 @@ define_class!(
             let asked = Request::Changes {
                 domain: self.ivars().domain.clone(),
                 anchor: from,
+                limit: None,
             };
             match ipc::ask(&asked) {
                 Ok(Reply::Changes {
                     updated,
                     deleted,
                     anchor,
+                    ..
                 }) => {
                     let gone: Vec<Retained<NSString>> =
                         deleted.iter().map(|id| NSString::from_str(id)).collect();

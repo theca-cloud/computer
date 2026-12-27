@@ -3,8 +3,8 @@
 //! and the app answers from the drive's entries. No plan, no scan: the
 //! system holds the local side. Local changes go to the server at once (an
 //! upload, a move, the trash) and are recorded; the feed's are applied to the
-//! entries (`apply_remote`), each stamped with the pair's counter, and the
-//! system is told to ask for them.
+//! entries (`apply_remote`), each stamped with the drives' next number, and
+//! the system is told to ask for them, a page at a time.
 //!
 //! The answering is plain Rust (tested on every OS against the real
 //! server); only the socket and the system's calls are macOS's.
@@ -19,12 +19,12 @@ use theca_client::{
 };
 use theca_common::api;
 use theca_common::name::Name;
-use theca_fileprovider::protocol::{Code, Item, ROOT, Reply, Request, WORKING_SET};
+use theca_fileprovider::protocol::{Code, Item, PAGE, ROOT, Reply, Request, WORKING_SET};
 use tracing::Instrument;
 use uuid::Uuid;
 
 use super::lock;
-use crate::state::{Entry, Pair, State};
+use crate::state::{Changed, Entry, Mark, Pair, State};
 
 /// The one domain every drive is listed in: the state's `drives_id` and the
 /// `drives_name` `add` gave it, which go together to every call that builds a
@@ -58,28 +58,59 @@ fn parse_id(id: &str) -> Option<(Uuid, Option<Uuid>)> {
     }
 }
 
-/// The anchor the system keeps: every drive's counter, `<pair uuid>:<seq>`
-/// joined by commas, in the order of the UUIDs.
-fn anchor_text(seqs: &[(Uuid, i64)]) -> String {
-    let mut seqs = seqs.to_vec();
-    seqs.sort();
-    seqs.iter()
-        .map(|(pair, seq)| format!("{pair}:{seq}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// The anchor the system keeps: how far it is in the drives' changes, `2:<seq>`
+/// (all up to that number) or `2:<seq>:<node>` (within it, up to that node).
+/// Its size never grows: the system takes 500 bytes (theca/computer#200).
+fn anchor_text(at: Mark) -> String {
+    match at.node {
+        None => format!("2:{}", at.seq),
+        Some(node) => format!("2:{}:{node}", at.seq),
+    }
 }
 
-/// What an anchor says, or none when it isn't one this app gave.
-fn parse_anchor(text: &str) -> Option<HashMap<Uuid, i64>> {
+/// What an anchor says.
+enum Anchor {
+    At(Mark),
+    /// From the beginning: none yet, or one from before the anchors had one
+    /// number (`<pair uuid>:<seq>` joined by commas), with the drives it names.
+    Start(Vec<Uuid>),
+}
+
+/// What an anchor says, or nothing when it isn't one this app gave.
+fn parse_anchor(text: &str) -> Option<Anchor> {
     if text.is_empty() {
-        return Some(HashMap::new());
+        return Some(Anchor::Start(Vec::new()));
     }
-    text.split(',')
+    if let Some(at) = text.strip_prefix("2:") {
+        let (seq, node) = match at.split_once(':') {
+            Some((seq, node)) => (seq, Some(node.parse().ok()?)),
+            None => (at, None),
+        };
+        return Some(Anchor::At(Mark {
+            seq: seq.parse().ok()?,
+            node,
+        }));
+    }
+    let drives = text
+        .split(',')
         .map(|part| {
             let (pair, seq) = part.split_once(':')?;
-            Some((pair.parse().ok()?, seq.parse().ok()?))
+            seq.parse::<i64>().ok()?;
+            pair.parse().ok()
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(Anchor::Start(drives))
+}
+
+/// A listing's next page: past the node or drive `last`.
+fn page_after(last: Uuid) -> String {
+    format!("n:{last}")
+}
+
+/// Where a listing's page starts: `page_after`'s; anything else (the system's
+/// own first page) is the beginning.
+fn after_page(page: Option<&str>) -> Option<Uuid> {
+    page?.strip_prefix("n:")?.parse().ok()
 }
 
 /// A drive the app serves: its pair, its account's client.
@@ -92,11 +123,6 @@ struct Drive {
     /// opens what is here, but fetches and uploads nothing (the system tries
     /// again).
     active: bool,
-    /// The system has been told of its folder (a listing of the domain, or the
-    /// changes since an anchor): until then the anchor leaves it out, so that
-    /// the first changes the system asks for bring the folder, which a system
-    /// that never lists the domain (a test reading it as files) would not.
-    announced: bool,
 }
 
 /// The drives this process lists in the one domain, by pair UUID, and what
@@ -163,7 +189,6 @@ impl Provider {
     ) {
         self.preread.serve(uuid);
         let mut drives = lock(&self.drives);
-        let announced = drives.get(&uuid).is_some_and(|d| d.announced);
         drives.insert(
             uuid,
             Drive {
@@ -172,7 +197,6 @@ impl Provider {
                 state,
                 cancel,
                 active,
-                announced,
             },
         );
     }
@@ -295,15 +319,25 @@ impl Provider {
     async fn answer_in(&self, request: Request) -> Reply {
         let named = match &request {
             Request::Item { id, .. } if id == ROOT => return Reply::Item(top_item()),
-            Request::List { container, .. } if container == ROOT => {
-                return self.drives_listed().unwrap_or_else(Reply::from);
+            Request::List {
+                container,
+                page,
+                limit,
+                ..
+            } if container == ROOT => {
+                return self
+                    .drives_listed(page.as_deref(), *limit)
+                    .unwrap_or_else(Reply::from);
             }
             Request::List { container, .. } if container == WORKING_SET => {
-                return Reply::Items { items: Vec::new() };
+                return Reply::Items {
+                    items: Vec::new(),
+                    next: None,
+                };
             }
             Request::Anchor { .. } => return self.anchor().unwrap_or_else(Reply::from),
-            Request::Changes { anchor, .. } => {
-                return self.changes(anchor).unwrap_or_else(Reply::from);
+            Request::Changes { anchor, limit, .. } => {
+                return self.changes(anchor, *limit).unwrap_or_else(Reply::from);
             }
             Request::Materialized { ids, .. } => {
                 self.materialized_ids(ids);
@@ -386,8 +420,11 @@ impl Provider {
             Request::Free { ids, .. } => ids.clone(),
             _ => Vec::new(),
         };
+        // A listing's first page only: the folders below are read ahead once.
         let listed = match &request {
-            Request::List { container, .. } => Some(container.clone()),
+            Request::List {
+                container, page, ..
+            } if after_page(page.as_deref()).is_none() => Some(container.clone()),
             _ => None,
         };
         let reply = answered.answer(request).await;
@@ -476,23 +513,47 @@ impl Provider {
     /// domain before the drive was there, and the one signal that told it may
     /// have found it busy): it never learns of the folder unless told again.
     pub fn unannounced(&self) -> bool {
-        lock(&self.drives).values().any(|d| !d.announced)
+        lock(&self.drives).values().any(|d| {
+            d.state
+                .hidden_drives()
+                .is_ok_and(|hidden| hidden.contains(&d.pair))
+        })
+    }
+
+    /// The state the served drives are in: none served, nothing to answer from.
+    fn state(&self) -> Result<Arc<State>, Failed> {
+        lock(&self.drives)
+            .values()
+            .next()
+            .map(|d| d.state.clone())
+            .ok_or_else(|| failed(Code::ServerUnreachable, "Theca doesn't serve a drive yet"))
     }
 
     /// The drives, each a folder, named as it is where Theca keeps it.
-    fn drives_listed(&self) -> Result<Reply, Failed> {
+    fn drives_listed(&self, page: Option<&str>, limit: Option<usize>) -> Result<Reply, Failed> {
+        let after = after_page(page);
+        let mut found: Vec<(Uuid, i64, Arc<State>)> = lock(&self.drives)
+            .iter()
+            .filter(|(uuid, _)| after.is_none_or(|a| **uuid > a))
+            .map(|(uuid, d)| (*uuid, d.pair, d.state.clone()))
+            .collect();
+        found.sort_by_key(|(uuid, ..)| *uuid);
+        let next = limit
+            .map(|l| l.max(1))
+            .filter(|&l| found.len() > l)
+            .map(|l| {
+                found.truncate(l);
+                page_after(found[l - 1].0)
+            });
         let mut items = Vec::new();
-        for (uuid, drive) in lock(&self.drives).iter_mut() {
-            let pair = drive
-                .state
-                .pair(drive.pair)
+        for (uuid, id, state) in found {
+            let pair = state
+                .pair(id)
                 .map_err(|e| from_state(&e))?
                 .ok_or_else(|| failed(Code::NoSuchItem, "the drive was removed"))?;
-            drive.announced = true;
-            items.push(drive_item(&pair, *uuid));
+            items.push(drive_item(&pair, uuid));
         }
-        items.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Reply::Items { items })
+        Ok(Reply::Items { items, next })
     }
 
     fn materialized_ids(&self, ids: &[String]) {
@@ -509,98 +570,96 @@ impl Provider {
         table.extend(by_drive);
     }
 
-    /// Every drive's counter now.
+    /// The drives' last change.
     fn anchor(&self) -> Result<Reply, Failed> {
-        let mut seqs = Vec::new();
-        for (uuid, drive) in lock(&self.drives).iter().filter(|(_, d)| d.announced) {
-            let (_, _, now) = drive
-                .state
-                .changes_since(drive.pair, i64::MAX)
-                .map_err(|e| from_state(&e))?;
-            seqs.push((*uuid, now));
-        }
+        let seq = self.state()?.drive_counter().map_err(|e| from_state(&e))?;
         Ok(Reply::Anchor {
-            anchor: anchor_text(&seqs),
+            anchor: anchor_text(Mark { seq, node: None }),
         })
     }
 
-    /// What changed in every drive past an anchor. A drive the anchor doesn't
-    /// have is new: its folder and everything in it; one it has that is no
-    /// longer listed is gone: its folder.
-    fn changes(&self, anchor: &str) -> Result<Reply, Failed> {
-        let Some(known) = parse_anchor(anchor) else {
-            return Err(failed(
-                Code::SyncAnchorExpired,
-                "an anchor this app never gave",
-            ));
-        };
-        let mut updated = Vec::new();
+    /// A page of what changed past an anchor, in every drive the system was
+    /// told of, served or not (the state has it: an account signed out, an
+    /// engine not started yet). A served drive the system wasn't told of is
+    /// shown first: its folder and everything in it come after every anchor.
+    fn changes(&self, anchor: &str, limit: Option<usize>) -> Result<Reply, Failed> {
+        let expired = |why: &str| failed(Code::SyncAnchorExpired, why);
+        let parsed =
+            parse_anchor(anchor).ok_or_else(|| expired("an anchor this app never gave"))?;
+        let state = self.state()?;
+        let served: Vec<i64> = lock(&self.drives).values().map(|d| d.pair).collect();
+        let hidden = state.hidden_drives().map_err(|e| from_state(&e))?;
+        for pair in served.into_iter().filter(|p| hidden.contains(p)) {
+            state.show_drive(pair).map_err(|e| from_state(&e))?;
+        }
         let mut deleted = Vec::new();
-        let mut seqs = Vec::new();
-        let mut drives = lock(&self.drives);
-        // Removed from the state while still listed (its engine hasn't looked
-        // yet): gone, as if it were not listed.
-        let mut removed = HashSet::new();
-        for (uuid, drive) in drives.iter_mut() {
-            let Some(pair) = drive.state.pair(drive.pair).map_err(|e| from_state(&e))? else {
-                removed.insert(*uuid);
-                continue;
-            };
-            drive.announced = true;
-            let answer = Answer {
-                pair: &pair,
-                uuid: *uuid,
-                state: &drive.state,
-                client: &drive.client,
-                cancel: &drive.cancel,
-            };
-            let from = match known.get(uuid) {
-                Some(seq) => *seq,
-                None => {
-                    // New to the system: the folder, and what is in it.
-                    updated.push(drive_item(&pair, *uuid));
-                    -1
+        let after = match parsed {
+            Anchor::At(at) => {
+                // Past this state's: from before it (a state lost, reinstalled),
+                // the system lists again.
+                if at.seq > state.drive_counter().map_err(|e| from_state(&e))? {
+                    return Err(expired("an anchor this state never gave"));
+                }
+                at
+            }
+            // Everything again, over what the system has: a drive it knew that
+            // is none anymore is said gone, having no record.
+            Anchor::Start(known) => {
+                for uuid in known {
+                    if state
+                        .pair_by_uuid(uuid)
+                        .map_err(|e| from_state(&e))?
+                        .is_none()
+                    {
+                        deleted.push(item_id(uuid, None));
+                    }
+                }
+                Mark::default()
+            }
+        };
+        let limit = limit.unwrap_or(PAGE).max(1);
+        let page = state
+            .changes_page(after, limit)
+            .map_err(|e| from_state(&e))?;
+        // Each drive's pair and kept nodes, read once. None: removed since the
+        // page was read, which a later page says.
+        let mut drives: HashMap<Uuid, Option<(Pair, HashSet<Uuid>)>> = HashMap::new();
+        let mut updated = Vec::new();
+        for row in page.rows {
+            let uuid = match &row {
+                Changed::Drive(uuid) | Changed::Entry(uuid, _) => *uuid,
+                Changed::Gone(uuid, node) => {
+                    deleted.push(item_id(*uuid, Some(*node)));
+                    continue;
+                }
+                Changed::DriveGone(uuid) => {
+                    deleted.push(item_id(*uuid, None));
+                    continue;
                 }
             };
-            let (changed, gone, now) = drive
-                .state
-                .changes_since(drive.pair, from)
-                .map_err(|e| from_state(&e))?;
-            if now < from {
-                // An anchor from before this state (a lost state, reinstalled):
-                // the system lists again.
-                return Err(failed(
-                    Code::SyncAnchorExpired,
-                    "an anchor this state never gave",
-                ));
+            if let std::collections::hash_map::Entry::Vacant(vacant) = drives.entry(uuid) {
+                let found = match state.pair_by_uuid(uuid).map_err(|e| from_state(&e))? {
+                    Some(pair) => {
+                        let kept = state.kept(pair.id).map_err(|e| from_state(&e))?;
+                        Some((pair, kept))
+                    }
+                    None => None,
+                };
+                vacant.insert(found);
             }
-            let kept = answer.kept()?;
-            for e in &changed {
-                updated.push(answer.shown(e, &kept)?);
+            let Some((pair, kept)) = &drives[&uuid] else {
+                continue;
+            };
+            match row {
+                Changed::Entry(_, e) => updated.push(shown(&state, pair, uuid, &e, kept)?),
+                _ => updated.push(drive_item(pair, uuid)),
             }
-            deleted.extend(gone.iter().map(|n| item_id(*uuid, Some(*n))));
-            seqs.push((*uuid, now));
         }
-        // A drive the system knew that is no drive anymore (out of the state): its
-        // folder is gone. One this process merely doesn't list (its account signed
-        // out, its engine not started yet) stays: the system keeps what it holds
-        // of it, and learns of it whole when it is listed again.
-        let state = drives.values().next().map(|d| d.state.clone());
-        deleted.extend(
-            known
-                .keys()
-                .filter(|uuid| !drives.contains_key(uuid) || removed.contains(uuid))
-                .filter(|uuid| {
-                    state
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.pair_by_uuid(**uuid), Ok(None)))
-                })
-                .map(|uuid| item_id(*uuid, None)),
-        );
         Ok(Reply::Changes {
             updated,
             deleted,
-            anchor: anchor_text(&seqs),
+            anchor: anchor_text(page.at),
+            more: page.more,
         })
     }
 }
@@ -620,6 +679,34 @@ fn top_item() -> Item {
         writable: false,
         fixed: true,
     }
+}
+
+/// An entry as the system shows it: kept if it or a folder above is.
+fn shown(
+    state: &State,
+    pair: &Pair,
+    uuid: Uuid,
+    e: &Entry,
+    kept: &HashSet<Uuid>,
+) -> Result<Item, Failed> {
+    let is_kept = kept_here(state, pair, e, kept).map_err(|e| from_state(&e))?;
+    Ok(Item {
+        id: item_id(uuid, Some(e.node)),
+        parent: if e.parent == pair.root {
+            item_id(uuid, None)
+        } else {
+            item_id(uuid, Some(e.parent))
+        },
+        name: e.name.clone(),
+        folder: !e.is_file,
+        size: u64::try_from(e.size).unwrap_or_default(),
+        version: e.version.map(|v| v.to_string()).unwrap_or_default(),
+        modified: (e.mtime != 0).then(|| e.mtime.div_euclid(1_000_000_000)),
+        kept: is_kept,
+        kept_itself: kept.contains(&e.node),
+        writable: pair.writable,
+        fixed: false,
+    })
 }
 
 /// A drive's folder in the drives folder.
@@ -652,7 +739,12 @@ impl Answer<'_> {
     async fn answer(&self, request: Request) -> Reply {
         let answered = match request {
             Request::Item { id, .. } => self.item(&id),
-            Request::List { container, .. } => self.list(&container),
+            Request::List {
+                container,
+                page,
+                limit,
+                ..
+            } => self.list(&container, page.as_deref(), limit),
             // The whole domain's, answered by the provider.
             Request::Anchor { .. } | Request::Changes { .. } | Request::Materialized { .. } => {
                 Err(failed(Code::CannotSynchronize, "a call for the domain"))
@@ -709,26 +801,8 @@ impl Answer<'_> {
         drive_item(self.pair, self.uuid)
     }
 
-    /// An entry as the system shows it: kept if it or a folder above is.
     fn shown(&self, e: &Entry, kept: &HashSet<Uuid>) -> Result<Item, Failed> {
-        let is_kept = kept_here(self.state, self.pair, e, kept).map_err(|e| from_state(&e))?;
-        Ok(Item {
-            id: item_id(self.uuid, Some(e.node)),
-            parent: if e.parent == self.pair.root {
-                item_id(self.uuid, None)
-            } else {
-                item_id(self.uuid, Some(e.parent))
-            },
-            name: e.name.clone(),
-            folder: !e.is_file,
-            size: u64::try_from(e.size).unwrap_or_default(),
-            version: e.version.map(|v| v.to_string()).unwrap_or_default(),
-            modified: (e.mtime != 0).then(|| e.mtime.div_euclid(1_000_000_000)),
-            kept: is_kept,
-            kept_itself: kept.contains(&e.node),
-            writable: self.pair.writable,
-            fixed: false,
-        })
+        shown(self.state, self.pair, self.uuid, e, kept)
     }
 
     fn kept(&self) -> Result<HashSet<Uuid>, Failed> {
@@ -743,18 +817,33 @@ impl Answer<'_> {
         Ok(Reply::Item(self.shown(&e, &self.kept()?)?))
     }
 
-    fn list(&self, container: &str) -> Result<Reply, Failed> {
+    fn list(
+        &self,
+        container: &str,
+        page: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Reply, Failed> {
         let parent = self.node(container)?;
         let kept = self.kept()?;
-        let children = self
+        let limit = limit.map(|l| l.max(1));
+        let mut children = self
             .state
-            .children(self.pair.id, parent)
+            .children_page(
+                self.pair.id,
+                parent,
+                after_page(page),
+                limit.map_or(usize::MAX, |l| l + 1),
+            )
             .map_err(|e| from_state(&e))?;
+        let next = limit.filter(|&l| children.len() > l).map(|l| {
+            children.truncate(l);
+            page_after(children[l - 1].node)
+        });
         let items = children
             .iter()
             .map(|e| self.shown(e, &kept))
             .collect::<Result<_, _>>()?;
-        Ok(Reply::Items { items })
+        Ok(Reply::Items { items, next })
     }
 
     /// The item's version (the entry's) downloaded into `into`.
@@ -1080,7 +1169,7 @@ impl Sink for IntoFile {
 }
 
 /// A macOS drive's round: what the feed brought, applied to its entries,
-/// each stamped with the pair's counter (nothing local to compare: the
+/// each stamped with the drives' next number (nothing local to compare: the
 /// system holds it). True when something changed (the system is told).
 pub fn apply_remote(state: &State, pair: &Pair) -> crate::state::Result<bool> {
     let pending = state.remote(pair.id)?;
@@ -1387,17 +1476,35 @@ mod tests {
         assert!(!info.contains("took="), "{info}");
     }
 
-    /// The anchor lists every drive's counter, in one order whatever the
-    /// order they came in, and reads back; what isn't one is refused.
+    /// An anchor reads back, whole or within a number, and stays short; an
+    /// old one, naming every drive, starts again; what isn't one is refused.
     #[test]
     fn an_anchor_reads_back() {
+        for at in [
+            Mark::default(),
+            Mark {
+                seq: i64::MAX,
+                node: Some(Uuid::now_v7()),
+            },
+        ] {
+            let text = anchor_text(at);
+            assert!(text.len() < 64, "{text}");
+            assert!(matches!(parse_anchor(&text), Some(Anchor::At(read)) if read == at));
+        }
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let text = anchor_text(&[(b, 7), (a, 3)]);
-        assert_eq!(text, anchor_text(&[(a, 3), (b, 7)]));
-        assert_eq!(parse_anchor(&text), Some(HashMap::from([(a, 3), (b, 7)])));
-        assert_eq!(parse_anchor(""), Some(HashMap::new()), "no drive yet");
-        for bad in ["nonsense", "x:1", &format!("{a}:x"), &format!("{a}:1,")] {
-            assert_eq!(parse_anchor(bad), None, "{bad:?}");
+        assert!(matches!(parse_anchor(""), Some(Anchor::Start(d)) if d.is_empty()));
+        let old = format!("{a}:7,{b}:3");
+        assert!(matches!(parse_anchor(&old), Some(Anchor::Start(d)) if d == [a, b]));
+        for bad in [
+            "nonsense",
+            "x:1",
+            "2:",
+            "2:x",
+            "2:1:x",
+            &format!("{a}:x"),
+            &format!("{a}:1,"),
+        ] {
+            assert!(parse_anchor(bad).is_none(), "{bad:?}");
         }
     }
 }

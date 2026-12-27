@@ -676,14 +676,14 @@ pub struct Mark {
     pub node: Option<Uuid>,
 }
 
-/// One change of a Mac's drives (a pair by its ID).
+/// One change of a Mac's drives (a drive by its pair's UUID).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Changed {
     /// A drive's folder.
-    Drive(i64),
-    Entry(i64, Entry),
+    Drive(Uuid),
+    Entry(Uuid, Entry),
     /// A node gone from a drive.
-    Gone(i64, Uuid),
+    Gone(Uuid, Uuid),
     /// A drive removed, by its pair's UUID.
     DriveGone(Uuid),
 }
@@ -1291,6 +1291,32 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A folder's entries in the order of their nodes, `limit` of them past
+    /// `after`: a page of a listing.
+    pub fn children_page(
+        &self,
+        pair: i64,
+        parent: Uuid,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<Entry>> {
+        let db = self.db();
+        let mut query = db.prepare(&format!(
+            "SELECT {ENTRY} FROM entry WHERE pair = ?1 AND parent = ?2 AND node > ?3
+             ORDER BY node LIMIT ?4"
+        ))?;
+        let rows = query.query_map(
+            params![
+                pair,
+                parent.to_string(),
+                after.map(|n| n.to_string()).unwrap_or_default(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            entry_row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A macOS drive's entry as it is now, recorded, stamped with the pair's
     /// counter (its change listed past the anchors before it).
     pub fn stamp(&self, pair: i64, e: &Entry) -> Result<()> {
@@ -1389,6 +1415,15 @@ impl State {
         Ok(())
     }
 
+    /// The drives the system wasn't told of.
+    pub fn hidden_drives(&self) -> Result<HashSet<i64>> {
+        let db = self.db();
+        let mut query =
+            db.prepare("SELECT id FROM pair WHERE mode = 'drive' AND shown_seq IS NULL")?;
+        let rows = query.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// No drive's folder told to the system: a new domain knows none of them.
     pub fn hide_drives(&self) -> Result<()> {
         self.db()
@@ -1408,17 +1443,17 @@ impl State {
         let node = after.node.map_or_else(|| "~".to_owned(), |n| n.to_string());
         // The entries are the outer loop (CROSS JOIN), so that the index on
         // (seq, node) gives the order and a page costs what it holds.
-        let keys: Vec<(i64, Uuid, i64, Option<i64>)> = {
+        let keys: Vec<(i64, Uuid, i64, Option<Uuid>)> = {
             let mut query = tx.prepare(
-                "SELECT e.seq, e.node, 0, e.pair FROM entry e INDEXED BY entry_seq
+                "SELECT e.seq, e.node, 0, p.uuid FROM entry e INDEXED BY entry_seq
                      CROSS JOIN pair p ON p.id = e.pair
                      WHERE e.seq > 0 AND (e.seq, e.node) > (?1, ?2) AND p.shown_seq IS NOT NULL
                  UNION ALL
-                 SELECT g.seq, g.node, 1, g.pair FROM entry_gone g INDEXED BY entry_gone_seq
+                 SELECT g.seq, g.node, 1, p.uuid FROM entry_gone g INDEXED BY entry_gone_seq
                      CROSS JOIN pair p ON p.id = g.pair
                      WHERE g.seq > 0 AND (g.seq, g.node) > (?1, ?2) AND p.shown_seq IS NOT NULL
                  UNION ALL
-                 SELECT shown_seq, uuid, 2, id FROM pair
+                 SELECT shown_seq, uuid, 2, uuid FROM pair
                      WHERE shown_seq IS NOT NULL AND (shown_seq, uuid) > (?1, ?2)
                  UNION ALL
                  SELECT seq, uuid, 3, NULL FROM drive_gone WHERE (seq, uuid) > (?1, ?2)
@@ -1430,7 +1465,14 @@ impl State {
                     node,
                     i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1)
                 ],
-                |r| Ok((r.get(0)?, uuid(r.get(1)?), r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        uuid(r.get(1)?),
+                        r.get(2)?,
+                        r.get::<_, Option<String>>(3)?.map(uuid),
+                    ))
+                },
             )?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -1447,14 +1489,15 @@ impl State {
             },
         };
         let mut entry = tx.prepare(&format!(
-            "SELECT {ENTRY} FROM entry WHERE pair = ?1 AND node = ?2"
+            "SELECT {ENTRY} FROM entry
+             WHERE pair = (SELECT id FROM pair WHERE uuid = ?1) AND node = ?2"
         ))?;
         let mut rows = Vec::with_capacity(keys.len());
         for &(_, node, kind, pair) in keys {
             rows.push(match (kind, pair) {
                 (0, Some(pair)) => Changed::Entry(
                     pair,
-                    entry.query_row(params![pair, node.to_string()], entry_row)?,
+                    entry.query_row(params![pair.to_string(), node.to_string()], entry_row)?,
                 ),
                 (1, Some(pair)) => Changed::Gone(pair, node),
                 (2, Some(pair)) => Changed::Drive(pair),
@@ -1462,34 +1505,6 @@ impl State {
             });
         }
         Ok(Changes { rows, more, at })
-    }
-
-    /// A macOS drive's changes past `anchor`: the entries changed, the nodes
-    /// gone, and the counter now. Gone rows stay for the drive's life: a
-    /// system asking from an older anchor (restored) still learns of them.
-    pub fn changes_since(&self, pair: i64, anchor: i64) -> Result<(Vec<Entry>, Vec<Uuid>, i64)> {
-        let db = self.db();
-        // One read transaction, so one snapshot (WAL): the engine stamps
-        // through a connection of its own, and a stamp committed between the
-        // three reads would be covered by the counter returned yet missing
-        // from the entries, so the system would never be told of it
-        // (theca/computer#151).
-        let tx = db.unchecked_transaction()?;
-        let changed = {
-            let mut query = tx.prepare(&format!(
-                "SELECT {ENTRY} FROM entry WHERE pair = ?1 AND seq > ?2"
-            ))?;
-            let rows = query.query_map(params![pair, anchor], entry_row)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let gone = {
-            let mut query =
-                tx.prepare("SELECT node FROM entry_gone WHERE pair = ?1 AND seq > ?2")?;
-            let rows = query.query_map(params![pair, anchor], |r| Ok(uuid(r.get(0)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let now = tx.query_row("SELECT seq FROM pair WHERE id = ?1", [pair], |r| r.get(0))?;
-        Ok((changed, gone, now))
     }
 
     /// Each pair's counter of changes to its entries.
@@ -2375,11 +2390,12 @@ mod tests {
         assert!(rows.is_empty(), "nothing told of yet: {rows:?}");
 
         state.show_drive(one).unwrap();
+        let uuid = state.pair_uuid(one).unwrap().unwrap();
         let (rows, at) = pages(&state, before, 10);
         assert_eq!(rows.len(), 3, "{rows:?}");
-        assert!(rows.contains(&Changed::Drive(one)));
-        assert!(rows.contains(&Changed::Entry(one, node(10))));
-        assert!(rows.contains(&Changed::Gone(one, Uuid::from_u128(11))));
+        assert!(rows.contains(&Changed::Drive(uuid)));
+        assert!(rows.contains(&Changed::Entry(uuid, node(10))));
+        assert!(rows.contains(&Changed::Gone(uuid, Uuid::from_u128(11))));
         // Once only.
         state.show_drive(one).unwrap();
         assert!(pages(&state, at, 10).0.is_empty());
@@ -2431,8 +2447,9 @@ mod tests {
         // Between two pages.
         state.stamp(one, &node(30)).unwrap();
         state.stamp(one, &node(31)).unwrap();
+        let uuid = state.pair_uuid(one).unwrap().unwrap();
         let first = state.changes_page(at, 1).unwrap();
-        assert_eq!(first.rows, [Changed::Entry(one, node(30))]);
+        assert_eq!(first.rows, [Changed::Entry(uuid, node(30))]);
         assert!(first.more);
         let renamed = Entry {
             name: "b.txt".into(),
@@ -2444,8 +2461,8 @@ mod tests {
         assert_eq!(
             rest,
             [
-                Changed::Entry(one, renamed),
-                Changed::Gone(one, Uuid::from_u128(31))
+                Changed::Entry(uuid, renamed),
+                Changed::Gone(uuid, Uuid::from_u128(31))
             ]
         );
     }
@@ -2480,96 +2497,71 @@ mod tests {
         assert_eq!(pages(&state, at, 10).0, [Changed::DriveGone(uuid_two)]);
     }
 
-    /// A macOS drive's changes since an anchor: what changed, what went (a
-    /// folder with what is below it), past that anchor only, from an older
-    /// anchor too.
-    #[test]
-    fn changes_since_an_anchor() {
-        let state = State::memory().unwrap();
-        let pair = pair(&state);
-        let root = Uuid::from_u128(3);
-        let folder = Entry {
-            node: Uuid::from_u128(5),
-            parent: root,
-            name: "d".into(),
-            is_file: false,
-            ..entry()
-        };
-        let file = Entry {
-            parent: folder.node,
-            ..entry()
-        };
-        state.stamp(pair, &folder).unwrap();
-        state.stamp(pair, &file).unwrap();
-        let (changed, gone, two) = state.changes_since(pair, 0).unwrap();
-        assert_eq!((changed.len(), gone.len(), two), (2, 0, 2));
-        let renamed = Entry {
-            name: "b.txt".into(),
-            ..file.clone()
-        };
-        state.stamp(pair, &renamed).unwrap();
-        let (changed, _, three) = state.changes_since(pair, two).unwrap();
-        assert_eq!(
-            changed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-            ["b.txt"]
-        );
-        state.stamp_gone(pair, folder.node).unwrap();
-        let (changed, mut gone, four) = state.changes_since(pair, three).unwrap();
-        gone.sort();
-        assert_eq!(
-            (changed.len(), gone, four),
-            (0, vec![file.node, folder.node], 4)
-        );
-        assert!(state.entries(pair).unwrap().is_empty());
-        assert!(state.changes_since(pair, four).unwrap().1.is_empty());
-        assert_eq!(
-            state.changes_since(pair, three).unwrap().1.len(),
-            2,
-            "asked again"
-        );
-    }
-
     /// A Mac drive's changes are read while the engine stamps them through
     /// another connection (theca/computer#151): every entry stamped at or
-    /// below a counter `changes_since` returned was in what it returned, or
-    /// in an earlier answer. The three reads outside one transaction left
-    /// out an entry stamped between them, while the counter covered it. A
-    /// race, so a sweep: a thousand stamps against a reader never pausing.
+    /// below a number `changes_page` returned was in what it returned, or
+    /// in an earlier answer. Reads outside one transaction left out an entry
+    /// stamped between them, while the number covered it. A race, so a
+    /// sweep: a thousand stamps against a reader never pausing.
     #[test]
-    fn changes_since_loses_nothing_stamped_meanwhile() {
+    fn a_page_loses_nothing_stamped_meanwhile() {
         const STAMPED: u128 = 1000;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite");
         let writer = State::open(&path).unwrap();
-        let pair = pair(&writer);
+        let account = writer.pair(pair(&writer)).unwrap().unwrap().account;
+        let one = drive(&writer, account, 1);
+        writer.show_drive(one).unwrap();
         let reader = State::open(&path).unwrap();
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stamping = {
             let finished = finished.clone();
             std::thread::spawn(move || {
                 for n in 0..STAMPED {
-                    let e = Entry {
-                        node: Uuid::from_u128(1000 + n),
-                        ..entry()
-                    };
-                    writer.stamp(pair, &e).unwrap();
+                    writer.stamp(one, &node(1000 + n)).unwrap();
                 }
                 finished.store(true, std::sync::atomic::Ordering::SeqCst);
             })
         };
-        let (mut anchor, mut seen) = (0, HashSet::new());
+        let (mut at, mut seen) = (Mark::default(), HashSet::new());
         loop {
             // Read before the call: one more answer comes after the end.
             let done = finished.load(std::sync::atomic::Ordering::SeqCst);
-            let (changed, _, now) = reader.changes_since(pair, anchor).unwrap();
-            seen.extend(changed.into_iter().map(|e| e.node));
-            anchor = now;
-            if done {
+            let page = reader.changes_page(at, 100).unwrap();
+            seen.extend(page.rows.into_iter().filter_map(|row| match row {
+                Changed::Entry(_, e) => Some(e.node),
+                _ => None,
+            }));
+            at = page.at;
+            if done && !page.more {
                 break;
             }
         }
         stamping.join().unwrap();
         assert_eq!(seen.len() as u128, STAMPED, "entries never reported");
+    }
+
+    /// A folder's entries a page at a time, each once.
+    #[test]
+    fn a_folder_is_read_in_pages() {
+        let state = State::memory().unwrap();
+        let pair = pair(&state);
+        for n in [14, 12, 10, 13, 11] {
+            state.stamp(pair, &node(n)).unwrap();
+        }
+        let root = Uuid::from_u128(3);
+        let mut after = None;
+        let mut read = Vec::new();
+        loop {
+            let page = state.children_page(pair, root, after, 2).unwrap();
+            assert!(page.len() <= 2);
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|e| e.node);
+            read.extend(page.iter().map(|e| e.node.as_u128()));
+        }
+        assert_eq!(read, [10, 11, 12, 13, 14]);
     }
 
     /// A new state opened by several processes at once (the app, a `theca`
