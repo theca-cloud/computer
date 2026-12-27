@@ -49,6 +49,26 @@ pub struct Named {
     pub name: String,
 }
 
+/// The page of a listing the system asks for, when it is one of ours (the
+/// `next` of a reply, `n:<uuid>`); anything else is its own first page
+/// (`FPPageSortedByName`...).
+pub fn page_of(page: &[u8]) -> Option<String> {
+    std::str::from_utf8(page)
+        .ok()
+        .filter(|p| p.starts_with("n:"))
+        .map(str::to_owned)
+}
+
+/// How many items a page holds: what the system suggests (both suggestions are
+/// optional in its protocol), else `PAGE`. It refuses a hundred times its
+/// suggestion (theca/computer#200).
+pub fn page_size(suggested: Option<isize>) -> usize {
+    suggested
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(PAGE)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum Request {
@@ -203,6 +223,31 @@ pub enum Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a page this app made goes back to it: the system's own first
+    /// pages, whatever they hold, start a listing.
+    #[test]
+    fn a_page_of_ours_is_told_from_the_systems() {
+        let ours = "n:0190e6a0-0000-7000-8000-000000000001";
+        assert_eq!(page_of(ours.as_bytes()).as_deref(), Some(ours));
+        for theirs in [
+            &b"FPPageSortedByName\x01340"[..],
+            b"FPPageSortedByDate\x00",
+            b"",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(page_of(theirs), None, "{theirs:?}");
+        }
+    }
+
+    /// The system's suggestion, or `PAGE` when there is none, or a useless one.
+    #[test]
+    fn a_page_holds_what_the_system_suggests() {
+        assert_eq!(page_size(Some(50)), 50);
+        for none in [None, Some(0), Some(-1)] {
+            assert_eq!(page_size(none), PAGE, "{none:?}");
+        }
+    }
 
     /// An extension or an app still running from before an update leaves the
     /// pages out, and both sides read it.
