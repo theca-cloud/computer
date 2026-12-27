@@ -1,0 +1,41 @@
+# Throwaway (theca/computer#200): the Mac drive's scenarios on a runner. The
+# `-red` branch ignores "more follows", and its pages scenario must fail.
+name: try
+on:
+  push:
+    branches: [try/200-pages, try/200-pages-red]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: ui/.nvmrc
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: ci/postgres.sh
+      - name: Theca.app with its drive extension
+        run: |
+          cargo build --bin theca
+          cargo build -p theca-fileprovider --bins
+          ci/mac-app.sh app target/debug/theca target/debug/theca-drive /Applications/Theca.app
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted /Applications/Theca.app
+          pluginkit -a /Applications/Theca.app/Contents/PlugIns/ThecaDrive.appex
+          pluginkit -e use -i rs.theca.computer.drive
+      - run: scripts/ci.sh test "$FILTER"
+        env:
+          FILTER: ${{ github.ref_name == 'try/200-pages-red' && 'a_mac_drive_is_handed_over_in_pages' || 'a_mac_drive' }}
+          THECA_TEST_KEYCHAIN: os
+          THECA_TEST_DRIVE: "1"
+          THECA_TEST_MAC_APP: /Applications/Theca.app
+          THECA_TEST_MATERIALIZE: ${{ github.workspace }}/target/debug/theca-materialize
+      - if: failure()
+        run: |
+          cat "$HOME/Library/Group Containers/"*.rs.theca.computer/drive.log | tail -200 || true
+          log show --last 15m --style compact --predicate 'process == "theca-drive" OR process == "fileproviderd"' | tail -300
