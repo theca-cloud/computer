@@ -518,6 +518,9 @@ pub(crate) fn ensure_mac_domain(state: &State) -> Result<PathBuf> {
         .map_err(|e| OpError::Refused(format!("macOS didn't list the drives: {e}")))?
         .is_some();
     if !exists {
+        // A domain to be made knows no drive: said before it is, so that one
+        // stopped in between is not left with drives it is never told of.
+        state.hide_drives()?;
         theca_fileprovider::host::add(&domain.id, &domain.name).map_err(|e| {
             OpError::Refused(if e.contains("NSCocoaErrorDomain 516") {
                 "macOS refused the drives: ~/Library/CloudStorage/Theca is in the way (a \

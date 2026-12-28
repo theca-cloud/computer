@@ -26,6 +26,9 @@ pub fn group() -> String {
 }
 /// The socket's name in the group's folder.
 pub const SOCKET: &str = "theca.sock";
+/// The items in a page of changes or of a listing, when the system suggests no
+/// size (theca/computer#200).
+pub const PAGE: usize = 200;
 /// The system's name for a domain's root item.
 pub const ROOT: &str = "NSFileProviderRootContainerItemIdentifier";
 /// The system's working set: what it asks changes for.
@@ -46,18 +49,56 @@ pub struct Named {
     pub name: String,
 }
 
+/// What a listing's `next` page starts with, the last identifier sent after it.
+pub const PAGE_PREFIX: &str = "n:";
+
+/// The page of a listing the system asks for, when it is one of ours (the
+/// `next` of a reply); anything else is its own first page
+/// (`FPPageSortedByName`...).
+pub fn page_of(page: &[u8]) -> Option<String> {
+    std::str::from_utf8(page)
+        .ok()
+        .filter(|p| p.starts_with(PAGE_PREFIX))
+        .map(str::to_owned)
+}
+
+/// How many items a page holds: what the system suggests (both suggestions are
+/// optional in its protocol), else `PAGE`. It refuses a hundred times its
+/// suggestion (theca/computer#200).
+pub fn page_size(suggested: Option<isize>) -> usize {
+    suggested
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(PAGE)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
 pub enum Request {
     /// One item.
     Item { domain: String, id: String },
     /// A folder's items (`ROOT` for the root; the working set lists none:
-    /// its changes say everything).
-    List { domain: String, container: String },
-    /// The anchor now: every drive's counter.
+    /// its changes say everything), `limit` at a time from `page` (the `next`
+    /// of the reply before; anything else: the first). No `limit`: all of
+    /// them, for an extension still running from before an update.
+    List {
+        domain: String,
+        container: String,
+        #[serde(default)]
+        page: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// The anchor now.
     Anchor { domain: String },
-    /// What changed past `anchor`, as the app gave it.
-    Changes { domain: String, anchor: String },
+    /// What changed past `anchor`, as the app gave it, `limit` at a time (no
+    /// `limit`: `PAGE`).
+    Changes {
+        domain: String,
+        anchor: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// An item's content (its version as the item shows it) written to
     /// `into`, a file the extension can read, then handed to the system.
     Fetch {
@@ -145,6 +186,9 @@ pub enum Reply {
     Item(Item),
     Items {
         items: Vec<Item>,
+        /// The next page, when there is one.
+        #[serde(default)]
+        next: Option<String>,
     },
     Anchor {
         anchor: String,
@@ -153,6 +197,9 @@ pub enum Reply {
         updated: Vec<Item>,
         deleted: Vec<String>,
         anchor: String,
+        /// Whether more changes follow `anchor`.
+        #[serde(default)]
+        more: bool,
     },
     Done,
     Error {
@@ -179,6 +226,60 @@ pub enum Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a page this app made goes back to it: the system's own first
+    /// pages, whatever they hold, start a listing.
+    #[test]
+    fn a_page_of_ours_is_told_from_the_systems() {
+        let ours = "n:0190e6a0-0000-7000-8000-000000000001";
+        assert_eq!(page_of(ours.as_bytes()).as_deref(), Some(ours));
+        for theirs in [
+            &b"FPPageSortedByName\x01340"[..],
+            b"FPPageSortedByDate\x00",
+            b"",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(page_of(theirs), None, "{theirs:?}");
+        }
+    }
+
+    /// The system's suggestion, or `PAGE` when there is none, or a useless one.
+    #[test]
+    fn a_page_holds_what_the_system_suggests() {
+        assert_eq!(page_size(Some(50)), 50);
+        for none in [None, Some(0), Some(-1)] {
+            assert_eq!(page_size(none), PAGE, "{none:?}");
+        }
+    }
+
+    /// An extension or an app still running from before an update leaves the
+    /// pages out, and both sides read it.
+    #[test]
+    fn a_message_without_pages_reads() {
+        let read = |line: &str| serde_json::from_str::<Request>(line).unwrap();
+        assert!(matches!(
+            read(r#"{"call":"list","domain":"d","container":"c"}"#),
+            Request::List {
+                page: None,
+                limit: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            read(r#"{"call":"changes","domain":"d","anchor":""}"#),
+            Request::Changes { limit: None, .. }
+        ));
+        let reply = r#"{"reply":"changes","updated":[],"deleted":[],"anchor":"a"}"#;
+        assert!(matches!(
+            serde_json::from_str::<Reply>(reply).unwrap(),
+            Reply::Changes { more: false, .. }
+        ));
+        let reply = r#"{"reply":"items","items":[]}"#;
+        assert!(matches!(
+            serde_json::from_str::<Reply>(reply).unwrap(),
+            Reply::Items { next: None, .. }
+        ));
+    }
 
     /// What goes over the socket reads back as it was.
     #[test]

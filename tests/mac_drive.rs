@@ -952,3 +952,90 @@ async fn a_mac_drive_is_cut_off_while_theca_is_stopped_and_back_when_it_starts()
         "a reconnect renamed or moved the domain's folder"
     );
 }
+
+/// How many items a drive's folder holds, listed as Finder would; none when it
+/// can't be listed yet.
+fn items_in(path: &Path) -> usize {
+    std::fs::read_dir(path).map_or(0, |d| d.count())
+}
+
+/// More items than the system takes in one page (theca/computer#200): a
+/// folder lists whole, and what arrives while Theca is stopped all shows once
+/// it starts. A page is 200, so each is three.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mac_drive_is_handed_over_in_pages() {
+    const ITEMS: usize = 450;
+    theca_fileprovider::host::downloads_on_in_process();
+    let _one = ONE_DOMAIN_AT_A_TIME.lock().await;
+    let Some(app) = app() else {
+        return;
+    };
+    let theca = app.join("Contents/MacOS/theca");
+    let w = world().await;
+    let many = w
+        .admin
+        .create_folders(w.library.root, &["many".to_owned()])
+        .await
+        .unwrap()[0]
+        .id;
+    // Folders: items as good as files, and made in one call.
+    let names = |from: char| {
+        (0..ITEMS)
+            .map(|n| format!("{from}{n:03}"))
+            .collect::<Vec<_>>()
+    };
+    w.admin.create_folders(many, &names('a')).await.unwrap();
+
+    let (_dir, state_path, _account) = w.logged_in("mac").await;
+    let _removed = Removed(theca.clone(), state_path.clone());
+    let _debug_logs = DebugLogs::new(&theca, &state_path);
+    let added = Command::new(&theca)
+        .arg("--state")
+        .arg(&state_path)
+        .args(["add", "Docs", "--drive"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let pair = State::open(&state_path).unwrap().pairs().unwrap().remove(0);
+    let domain = domain_of(&State::open(&state_path).unwrap()).unwrap().id;
+    switch_on(&domain, &theca, &state_path);
+    let start = || {
+        Running(
+            Command::new(&theca)
+                .arg("--state")
+                .arg(&state_path)
+                .arg("run")
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let recorded = State::open(&state_path).unwrap();
+    let folder = || {
+        let path = recorded.pair(pair.id).unwrap().unwrap().path;
+        if let Some(domain) = path.parent() {
+            items_in(domain);
+        }
+        path.join("many")
+    };
+    let listed = |expected: usize| {
+        let folder = &folder;
+        async move {
+            let found = items_in(&folder());
+            if found != expected {
+                say("items in many", found.to_string());
+            }
+            found == expected
+        }
+    };
+
+    let run = start();
+    eventually_within(180, "the folder listed whole", || listed(ITEMS)).await;
+    stop(run);
+    w.admin.create_folders(many, &names('b')).await.unwrap();
+    let _run = start();
+    eventually_within(180, "what arrived while stopped", || listed(2 * ITEMS)).await;
+}
