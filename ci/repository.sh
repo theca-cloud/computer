@@ -32,7 +32,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 keep_bytes=${KEEP_BYTES:-$((5 * 1024 * 1024 * 1024))}
-apt_arches="amd64 arm64"
+# i386 and armhf have no package of ours: indexed empty, or apt says, on a
+# computer with either enabled, that the repository doesn't support it.
+apt_arches="amd64 arm64 i386 armhf"
 
 select_releases() {
     local budget=$1 total=0 tag bytes

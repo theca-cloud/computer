@@ -1,6 +1,8 @@
 //! The Theca sync client: local folders kept identical to libraries, both
 //! ways (wiki: Sync client; ADR 0004).
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 #[cfg(feature = "gui")]
 pub mod autostart;
 pub mod drive;

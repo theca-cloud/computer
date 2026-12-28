@@ -152,7 +152,8 @@ manifest it serves, after seeing A refuse B signed by another key and stay A.
 index lists the `.deb` and `.rpm` files of the release and, on a tag, of the earlier releases
 that carry a `repository.tar.gz`, newest first while they fit in 5 GiB; nothing is rebuilt (the
 packages are the releases' own). A run by hand signs with a throwaway key and lists its own
-packages only. `repository.tar.gz` (attached to the release, so in its `SHA256SUMS`) holds
+packages only. The apt index covers `i386` and `armhf` with nothing in them: without them, apt
+says on a computer with either enabled that the repository doesn't support it. `repository.tar.gz` (attached to the release, so in its `SHA256SUMS`) holds
 `deb/dists/stable/…`, `rpm/<x86_64|aarch64>/repodata/…`, the four files a user fetches to add
 the repository (`theca.sources`, `theca.gpg`, `theca.repo`, `RPM-GPG-KEY-theca`) and
 `files.txt`: one line a package, `<release> <asset name> <path in the tree>` (`deb/pool/<release>/…`,

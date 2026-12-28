@@ -5,6 +5,11 @@
 // Every app build, a debug one too, and never the CLI's (no `gui`), which must
 // print in a terminal.
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
+// `output`'s `say!` and `complain!` instead: these two panic.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
+#[macro_use]
+mod output;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +46,9 @@ enum CliError {
     Engine(#[from] engine::EngineError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The command did its work, what it said is lost.
+    #[error("the output couldn't be written: {0}")]
+    Output(&'static std::io::Error),
     #[error(transparent)]
     Update(#[from] theca::update::UpdateError),
     #[cfg(feature = "gui")]
@@ -376,6 +384,11 @@ fn main() -> ExitCode {
 }
 
 fn exit(result: Result<()>) -> ExitCode {
+    // A command that failed by itself keeps its own code and message.
+    let result = result.and_then(|()| match output::failure() {
+        Some(e) => Err(CliError::Output(e)),
+        None => Ok(()),
+    });
     match result {
         Ok(()) => {
             tracing::info!(target: theca::logs::EXIT, "done");
@@ -384,7 +397,7 @@ fn exit(result: Result<()>) -> ExitCode {
         Err(e) => {
             // In the file too (the terminal has it from the line below).
             tracing::warn!(target: theca::logs::EXIT, code = e.code(), "{e}");
-            eprintln!("theca: {e}");
+            complain!("theca: {e}");
             ExitCode::from(e.code())
         }
     }
@@ -432,25 +445,25 @@ async fn command(cli: Cli) -> Result<()> {
                 new_libraries,
                 state::NewLibraries::Silent,
                 |flow: &theca_common::api::LoginFlow| {
-                    println!("Open this page to allow \"{name}\": {}", flow.url);
-                    println!("Check it shows the code {}", flow.code);
+                    say!("Open this page to allow \"{name}\": {}", flow.url);
+                    say!("Check it shows the code {}", flow.code);
                 },
             )
             .await?;
             let in_state = matches!(account.password, state::Password::InState(_));
             if !no_keyring && in_state {
-                println!(
+                say!(
                     "No keychain could be reached: the app password is kept in {}.",
                     path.display()
                 );
             }
-            println!(
+            say!(
                 "Logged in as {} on {}. Libraries go into {} by default.",
                 account.email,
                 account.instance,
                 account.default_folder.display()
             );
-            println!(
+            say!(
                 "Libraries new to it later: {}.",
                 new_libraries_said(account.new_libraries, account.auto_sync_limit)
             );
@@ -462,7 +475,7 @@ async fn command(cli: Cli) -> Result<()> {
                 Ok(libraries) => {
                     let unsynced: Vec<_> = libraries.iter().filter(|l| l.pair.is_none()).collect();
                     if !unsynced.is_empty() {
-                        println!("Its libraries, to add as a synced folder or a drive:");
+                        say!("Its libraries, to add as a synced folder or a drive:");
                     }
                     for l in &unsynced {
                         let size = l.size.map_or_else(|| "?".into(), size);
@@ -480,10 +493,10 @@ async fn command(cli: Cli) -> Result<()> {
                             format!("{:?}", l.library.name)
                         };
                         let organization = l.organization.as_deref().unwrap_or("?");
-                        println!("  theca add {which}  (or --drive)  # {size}, {organization}");
+                        say!("  theca add {which}  (or --drive)  # {size}, {organization}");
                     }
                 }
-                Err(e) => println!("Its libraries: theca libraries ({e})."),
+                Err(e) => say!("Its libraries: theca libraries ({e})."),
             }
             // Whoever ran it: `sudo`'s caller, not root (the service runs as
             // the user whose state this is).
@@ -492,13 +505,13 @@ async fn command(cli: Cli) -> Result<()> {
                 .ok()
                 .filter(|user| !user.is_empty());
             if let Some(hint) = ops::service_hint(std::env::consts::OS, in_state, user.as_deref()) {
-                println!("{hint}");
+                say!("{hint}");
             }
         }
         Command::Accounts => {
             for a in state.accounts()? {
                 let signed_out = if a.signed_out { " (signed out)" } else { "" };
-                println!(
+                say!(
                     "{}  {} on {}{signed_out}, into {}, as {}",
                     a.id,
                     a.email,
@@ -541,9 +554,9 @@ async fn command(cli: Cli) -> Result<()> {
                 state.set_auto_sync_limit(account.id, bytes)?;
             }
             let a = state.account(account.id)?.unwrap_or(account);
-            println!("{} on {}", a.email, a.instance);
-            println!("  libraries go into {}", a.default_folder.display());
-            println!(
+            say!("{} on {}", a.email, a.instance);
+            say!("  libraries go into {}", a.default_folder.display());
+            say!(
                 "  new libraries: {}",
                 new_libraries_said(a.new_libraries, a.auto_sync_limit)
             );
@@ -554,9 +567,9 @@ async fn command(cli: Cli) -> Result<()> {
         } => {
             let account = ops::find_account(&state, Some(&account))?;
             let kept = ops::remove_account(&state, &account, delete_files).await?;
-            println!("Removed {}.", account.email);
+            say!("Removed {}.", account.email);
             if kept > 0 {
-                println!("Kept {} that weren't synced.", plural(kept, "file"));
+                say!("Kept {} that weren't synced.", plural(kept, "file"));
             }
         }
         Command::Libraries { account } => {
@@ -566,8 +579,8 @@ async fn command(cli: Cli) -> Result<()> {
                 let organization = l.organization.as_deref().unwrap_or("?");
                 let name = format!("{} ({organization}, {})", l.library.name, l.library.id);
                 match &l.pair {
-                    Some(p) => println!("{name}  {size}  synced into {}", p.path.display()),
-                    None => println!("{name}  {size}  not synced"),
+                    Some(p) => say!("{name}  {size}  synced into {}", p.path.display()),
+                    None => say!("{name}  {size}  not synced"),
                 }
             }
         }
@@ -586,23 +599,23 @@ async fn command(cli: Cli) -> Result<()> {
             };
             let pair = ops::add(&state, &account, &library, path, merge, mode).await?;
             let what = if drive { "is a drive in" } else { "syncs into" };
-            println!(
+            say!(
                 "{} {what} {} (theca run, or the app, does it).",
                 pair.library_name,
                 pair.path.display()
             );
             #[cfg(target_os = "macos")]
             if drive {
-                println!("{SWITCH_ON}");
+                say!("{SWITCH_ON}");
             }
         }
         Command::Remove { pair, delete_files } => {
             let pair = ops::find_pair(&state, &pair)?;
             match ops::remove(&state, &pair, delete_files)? {
                 ops::Removed::Done(kept) => {
-                    println!("{} isn't synced anymore.", pair.path.display());
+                    say!("{} isn't synced anymore.", pair.path.display());
                     if kept > 0 {
-                        println!("Kept {} that weren't synced.", plural(kept, "file"));
+                        say!("Kept {} that weren't synced.", plural(kept, "file"));
                     }
                 }
                 ops::Removed::Handed { aside } => say_handed_over(&state, &pair, &aside),
@@ -619,7 +632,7 @@ async fn command(cli: Cli) -> Result<()> {
             let path = path.canonicalize().unwrap_or(path);
             match ops::locate(&state, &pair, &path, confirm)? {
                 ops::Located::Moved => {
-                    println!("{} syncs into {}.", pair.library_name, path.display())
+                    say!("{} syncs into {}.", pair.library_name, path.display())
                 }
                 ops::Located::Different => {
                     return refused(format!(
@@ -634,8 +647,8 @@ async fn command(cli: Cli) -> Result<()> {
             #[cfg(feature = "self-update")]
             print_newer_release(&state, &manifest_url).await;
             status(&state)?;
-            println!("{}", statistics_said(&state)?);
-            println!("{}", error_reports_said(&state)?);
+            say!("{}", statistics_said(&state)?);
+            say!("{}", error_reports_said(&state)?);
         }
         Command::ErrorReports { action } => {
             match action {
@@ -653,11 +666,11 @@ async fn command(cli: Cli) -> Result<()> {
                         return refused("no error tracker to send to (a debug build has none)");
                     }
                     theca::errors::send_test();
-                    println!("A test report is on its way.");
+                    say!("A test report is on its way.");
                 }
                 None => {}
             }
-            println!("{}", error_reports_said(&state)?);
+            say!("{}", error_reports_said(&state)?);
         }
         Command::Statistics { choice } => {
             if let Some(choice) = choice
@@ -666,7 +679,7 @@ async fn command(cli: Cli) -> Result<()> {
                 // Once, here, before the command ends: 10 seconds at most.
                 theca::stats::erase_here(id).await;
             }
-            println!("{}", statistics_said(&state)?);
+            say!("{}", statistics_said(&state)?);
         }
         #[cfg(feature = "self-update")]
         Command::Update => update_now(&path, &state, &manifest_url).await?,
@@ -674,9 +687,9 @@ async fn command(cli: Cli) -> Result<()> {
         Command::Updates { mode } => match mode {
             Some(mode) => {
                 update::set_mode(&state, mode)?;
-                println!("Updates: {}", mode.as_str());
+                say!("Updates: {}", mode.as_str());
             }
-            None => println!("Updates: {}", update::mode(&state)?.as_str()),
+            None => say!("Updates: {}", update::mode(&state)?.as_str()),
         },
         #[cfg(not(feature = "self-update"))]
         Command::Update | Command::Updates { .. } => {
@@ -687,9 +700,9 @@ async fn command(cli: Cli) -> Result<()> {
                 if pair.mode == state::Mode::Drive {
                     match ops::remove(&state, &pair, false)? {
                         ops::Removed::Done(kept) => {
-                            println!("{} isn't a drive anymore.", pair.path.display());
+                            say!("{} isn't a drive anymore.", pair.path.display());
                             if kept > 0 {
-                                println!("Kept {} that weren't uploaded.", plural(kept, "file"));
+                                say!("Kept {} that weren't uploaded.", plural(kept, "file"));
                             }
                         }
                         ops::Removed::Handed { aside } => say_handed_over(&state, &pair, &aside),
@@ -706,9 +719,9 @@ async fn command(cli: Cli) -> Result<()> {
                         name: d.name.clone(),
                     }) {
                         Ok(left) => {
-                            println!("The drive {} is removed from this Mac.", d.name);
+                            say!("The drive {} is removed from this Mac.", d.name);
                             if let Some(left) = left {
-                                println!("What wasn't uploaded is in {}.", left.display());
+                                say!("What wasn't uploaded is in {}.", left.display());
                             }
                         }
                         Err(e) => refused.push(format!("{}: {e}", d.name)),
@@ -728,13 +741,13 @@ async fn command(cli: Cli) -> Result<()> {
         Command::Free { paths } => {
             for path in paths {
                 let pair = ops::free(&state, &path)?;
-                println!("{} is freed ({}).", path.display(), pair.library_name);
+                say!("{} is freed ({}).", path.display(), pair.library_name);
             }
         }
         Command::Keep { paths } => {
             for path in paths {
                 let pair = ops::keep(&state, &path, true)?;
-                println!(
+                say!(
                     "{} is kept on this computer ({}).",
                     path.display(),
                     pair.library_name
@@ -754,7 +767,7 @@ async fn command(cli: Cli) -> Result<()> {
             } else {
                 ""
             };
-            println!(
+            say!(
                 "Drives keep up to {} downloaded{default}.",
                 limit_size(limit)
             );
@@ -793,8 +806,8 @@ async fn command(cli: Cli) -> Result<()> {
             } else {
                 ""
             };
-            println!("Logs: {folder}{default}");
-            println!(
+            say!("Logs: {folder}{default}");
+            say!(
                 "  level {}, {} days kept, up to {} in all",
                 s.level,
                 s.days,
@@ -802,19 +815,19 @@ async fn command(cli: Cli) -> Result<()> {
             );
             #[cfg(target_os = "macos")]
             if let Some(container) = theca_fileprovider::host::group_folder() {
-                println!(
+                say!(
                     "The drive extension's: {}",
                     container.join("drive.log").display()
                 );
             }
             if changed {
-                println!("Applies at the next start of the app or `theca run`.");
+                say!("Applies at the next start of the app or `theca run`.");
             }
         }
         Command::Dismiss { notice, all } => {
             if all {
                 let cleared = state.dismiss_all()?;
-                println!("Dismissed {}.", plural(cleared, "notice"));
+                say!("Dismissed {}.", plural(cleared, "notice"));
             } else if let Some(id) = notice {
                 if !state.notices()?.iter().any(|n| n.id == id) {
                     return refused(format!(
@@ -822,16 +835,16 @@ async fn command(cli: Cli) -> Result<()> {
                     ));
                 }
                 state.dismiss(id)?;
-                println!("Dismissed notice {id}.");
+                say!("Dismissed notice {id}.");
             }
         }
         Command::Undo => {
             let Some(notice) = state.latest_undo()? else {
-                println!("Nothing to undo.");
+                say!("Nothing to undo.");
                 return Ok(());
             };
             let restored = ops::undo(&state, notice.id).await?;
-            println!("Restored {}.", plural(restored, "item"));
+            say!("Restored {}.", plural(restored, "item"));
         }
         #[cfg(windows)]
         Command::Service { action } => {
@@ -842,7 +855,7 @@ async fn command(cli: Cli) -> Result<()> {
                 }
                 ServiceAction::Off { account } => theca::service::off(account.as_deref()),
             };
-            println!("{}", done.or_else(refused)?);
+            say!("{}", done.or_else(refused)?);
         }
         Command::Run {
             #[cfg(windows)]
@@ -980,7 +993,7 @@ fn service_body(
 async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let Some(release) = update::check(state, manifest_url).await? else {
-        println!("Theca {current} is the latest.");
+        say!("Theca {current} is the latest.");
         return Ok(());
     };
     // Held while installing: the app doesn't start meanwhile.
@@ -988,16 +1001,16 @@ async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -
     #[cfg(feature = "gui")]
     if lock.is_err() {
         if theca::gui::has_display() {
-            println!("The app is installing Theca {}.", release.version);
+            say!("The app is installing Theca {}.", release.version);
             match theca::gui::hand_over() {
                 Ok(()) => {
-                    println!("No app answered (`theca run` holds this state): installing here.")
+                    say!("No app answered (`theca run` holds this state): installing here.")
                 }
-                Err(e) => println!("The app can't be reached ({e}): installing here."),
+                Err(e) => say!("The app can't be reached ({e}): installing here."),
             }
         } else {
             // No display, no app on it (starting one to ask would panic).
-            println!("No display, so no app to hand this to: installing here.");
+            say!("No display, so no app to hand this to: installing here.");
         }
     }
     let _lock = lock;
@@ -1006,7 +1019,7 @@ async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -
         #[cfg(feature = "gui")]
         if cfg!(any(target_os = "macos", windows)) {
             theca::gui::install_now(manifest_url, &release, &servers).await?;
-            println!(
+            say!(
                 "Theca {} installed (was {current}): {}",
                 release.version,
                 release.notes_url()
@@ -1016,13 +1029,13 @@ async fn update_now(path: &std::path::Path, state: &State, manifest_url: &str) -
         return Err(update::UpdateError::NotInstalled.into());
     };
     update::install(&release, update::PUBLIC_KEY, &servers, &installed).await?;
-    println!(
+    say!(
         "Theca {} installed (was {current}): {}",
         release.version,
         release.notes_url()
     );
     if matches!(installed, update::Installed::Cli(_)) {
-        println!("A running `theca run` goes on with {current} until it starts again.");
+        say!("A running `theca run` goes on with {current} until it starts again.");
     }
     Ok(())
 }
@@ -1063,7 +1076,7 @@ fn ask_error_reports(state: &State, no_error_reports: bool) -> Result<()> {
         &mut std::io::stdout(),
     )?;
     if let Some(choice) = asked {
-        println!(
+        say!(
             "Error reports: {} (theca error-reports on|off changes it).",
             choice.as_str()
         );
@@ -1084,7 +1097,7 @@ fn ask_statistics(state: &State, no_statistics: bool) -> Result<()> {
         &mut std::io::stdout(),
     )?;
     if let Some(choice) = asked {
-        println!(
+        say!(
             "Usage statistics: {} (theca statistics on|off changes it).",
             choice.as_str()
         );
@@ -1105,7 +1118,7 @@ async fn print_newer_release(state: &State, manifest_url: &str) {
         return tracing::info!("no update check: the manifest took more than 3 s");
     };
     match checked {
-        Ok(Some(release)) => println!(
+        Ok(Some(release)) => say!(
             "Theca {} is available: theca update ({})\n",
             release.version,
             release.notes_url()
@@ -1192,7 +1205,7 @@ fn app(_: Option<PathBuf>, _: bool, _: Option<String>) -> Result<()> {
 /// once the drive is gone.
 fn say_handed_over(state: &State, pair: &state::Pair, aside: &std::path::Path) {
     let gone = wait_for_removal(state, pair);
-    println!(
+    say!(
         "{} isn't synced anymore. {} what wasn't uploaded goes to {}.",
         pair.path.display(),
         if gone {
@@ -1228,7 +1241,7 @@ fn pause(state: &State, pair: Option<String>, paused: bool) -> Result<()> {
     };
     for p in pairs {
         ops::set_paused(state, &p, paused)?;
-        println!(
+        say!(
             "{} {}",
             p.path.display(),
             if paused { "paused" } else { "resumed" }
@@ -1244,11 +1257,11 @@ fn status(state: &State) -> Result<()> {
     // ask a running engine.
     let transfers = state.progress()?;
     if accounts.is_empty() {
-        println!("No account: theca login <instance>");
+        say!("No account: theca login <instance>");
         return Ok(());
     }
     for a in &accounts {
-        println!(
+        say!(
             "{} on {}{}",
             a.email,
             a.instance,
@@ -1275,7 +1288,7 @@ fn status(state: &State) -> Result<()> {
                     )
                 })
                 .unwrap_or_default();
-            println!("  {}  {}  {what}{when}", p.library_name, p.path.display());
+            say!("  {}  {}  {what}{when}", p.library_name, p.path.display());
             #[cfg(target_os = "macos")]
             if p.mode == state::Mode::Drive {
                 let domain = theca::drive::provider::domain_of(state)
@@ -1286,7 +1299,7 @@ fn status(state: &State) -> Result<()> {
                         // Cut off while Theca isn't running (and served again once it is)
                         let cut_off =
                             theca_fileprovider::host::disconnected(&domain) == Ok(Some(true));
-                        println!(
+                        say!(
                             "    a drive, switched on{}",
                             if cut_off {
                                 ", cut off: Theca isn't running"
@@ -1296,18 +1309,18 @@ fn status(state: &State) -> Result<()> {
                         );
                     }
                     Ok(Some(false)) => {
-                        println!("    a drive waiting to be switched on: {SWITCH_ON}")
+                        say!("    a drive waiting to be switched on: {SWITCH_ON}")
                     }
                     Ok(None) => {
-                        println!("    a drive macOS doesn't have (removed in System Settings?)")
+                        say!("    a drive macOS doesn't have (removed in System Settings?)")
                     }
-                    Err(e) => println!("    a drive macOS doesn't say about yet ({e})"),
+                    Err(e) => say!("    a drive macOS doesn't say about yet ({e})"),
                 }
             }
             #[cfg(any(target_os = "linux", windows))]
             if p.mode == state::Mode::Drive {
                 let u = theca::drive::usage(state, p)?;
-                println!(
+                say!(
                     "    a drive: {} downloaded, {} kept, {} waiting to upload",
                     size(u.downloaded as i64),
                     u.kept,
@@ -1318,8 +1331,8 @@ fn status(state: &State) -> Result<()> {
     }
     let notices = state.notices()?;
     if !notices.is_empty() {
-        println!();
-        println!("Notices (`theca dismiss <number>` or `theca dismiss --all`):");
+        say!();
+        say!("Notices (`theca dismiss <number>` or `theca dismiss --all`):");
         for n in notices.iter().take(20) {
             let undo = if n.undo.is_some() {
                 " (theca undo)"
@@ -1331,7 +1344,7 @@ fn status(state: &State) -> Result<()> {
                 .as_deref()
                 .map(|p| format!("{p}: "))
                 .unwrap_or_default();
-            println!("  {:>3}  {} {}{}{undo}", n.id, n.level, path, n.message);
+            say!("  {:>3}  {} {}{}{undo}", n.id, n.level, path, n.message);
         }
     }
     // An account signed out, or a pair stopped, syncs nothing until someone
