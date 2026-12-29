@@ -9,7 +9,7 @@
       "keychain": true,
       "new_libraries": "sync",
       "password": "app-password-a",
-      "secret": "5430b1ee-b877-40f1-bbf5-fb5d6b792793",
+      "secret": "0fed9a47-3fdb-4013-a211-3dfde8bdef9c",
       "seen": [
         "01900000-0000-7000-8000-00000000000a",
         "01900000-0000-7000-8000-00000000001e",
@@ -41,7 +41,7 @@
   "notices": [
     {
       "account": "01900000-0000-7000-8000-000000000001",
-      "at": 1798553484974,
+      "at": 1798556732478,
       "level": "info",
       "library": "01900000-0000-7000-8000-00000000000a",
       "message": "moved to the trash",
@@ -50,7 +50,7 @@
     },
     {
       "account": "01900000-0000-7000-8000-000000000001",
-      "at": 1798553484975,
+      "at": 1798556732479,
       "level": "error",
       "library": "01900000-0000-7000-8000-00000000001e",
       "message": "stopped: the folder is missing (the local files stay)",
@@ -59,7 +59,7 @@
     },
     {
       "account": "01900000-0000-7000-8000-000000000002",
-      "at": 1798553484975,
+      "at": 1798556732479,
       "level": "error",
       "library": null,
       "message": "This device was signed out of https://files.example.org: sign in again, or remove the account",
@@ -132,7 +132,7 @@
       "root_file_id": "16777232:4242",
       "stop": null,
       "stop_detail": null,
-      "synced_at": 1798553484964,
+      "synced_at": 1798556732466,
       "writable": true
     },
     {

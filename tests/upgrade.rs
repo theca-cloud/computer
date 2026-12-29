@@ -75,13 +75,15 @@ fn every_release_state_reads_back() {
     for release in releases {
         let (dir, path, manifest) = copy_of(&release);
         let was = version(&path);
-        // A drive's counter used (the kept states' are all 0), which the one
-        // counter of every drive starts past.
+        // The drives' counter used (the kept states' are all 0): each drive's
+        // own until version 8, whose one counter starts past them, then that
+        // one, which a later version keeps.
         let highest = if was < 5 { 0 } else { 41 };
         if was >= 5 {
+            let counter = if was < 8 { "pair" } else { "drive_counter" };
             Connection::open(&path)
                 .unwrap()
-                .execute("UPDATE pair SET seq = ?1", [highest])
+                .execute(&format!("UPDATE {counter} SET seq = ?1"), [highest])
                 .unwrap();
         }
         let state = State::open(&path).unwrap_or_else(|e| panic!("{}: {e}", release.display()));
