@@ -9,7 +9,8 @@
 # files, `theca-cli` replaces it and the other way round, and removing the
 # package removes the files. A repository signed by another key is refused,
 # and so is a package that isn't the one the index lists (a byte appended):
-# nothing gets installed.
+# nothing gets installed. apt says nothing about the repository lacking an
+# architecture a computer has enabled beside its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -102,6 +103,23 @@ say "a package that isn't the one the index lists is refused"
 apt-get clean
 
 use "$GOOD"
+# A second architecture (i386 for Steam or Wine, armhf on arm64) is asked of
+# every repository, and apt says when one doesn't have it. riscv64, which we
+# don't index, shows the notice can be seen here. `apt -q=0`: apt-get, and apt
+# whose output isn't a terminal, hide their notices. Our repository alone.
+for arch in i386 armhf riscv64; do dpkg --add-architecture "$arch"; done
+said=$(apt -q=0 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/test.list -o Dir::Etc::sourceparts=- update 2>&1) ||
+    no "apt update: $said"
+case $said in
+*"doesn't support architecture 'riscv64'"*) ;;
+*) no "no notice for riscv64, so none could be seen: $said" ;;
+esac
+case $said in
+*"doesn't support architecture 'i386'"* | *"doesn't support architecture 'armhf'"*)
+    no "apt says: $(printf '%s\n' "$said" | tr '\r' '\n' | grep -a '^N:')" ;;
+esac
+for arch in i386 armhf riscv64; do dpkg --remove-architecture "$arch"; done
+say "no notice for i386 or armhf"
 apt-get update >/dev/null
 apt-get install -y theca >/dev/null
 [ "$(theca --version)" = "theca $VERSION" ] || no "theca --version: $(theca --version)"

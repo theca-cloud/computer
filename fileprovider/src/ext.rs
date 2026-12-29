@@ -35,7 +35,7 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 
 use crate::ipc::{self, log};
-use crate::protocol::{Code, FREE, Item as Entry, KEEP, Reply, Request};
+use crate::protocol::{Code, FREE, Item as Entry, KEEP, Reply, Request, page_of, page_size};
 
 /// Lets a completion block cross to the worker thread.
 struct Unsend<T>(T);
@@ -78,7 +78,7 @@ fn path_of(url: Option<&NSURL>) -> Option<PathBuf> {
     url.and_then(|u| u.to_file_path())
 }
 
-/// The anchor's bytes: the app's text (every drive's counter).
+/// The anchor's bytes: the app's text (how far the system is in the changes).
 fn anchor_data(anchor: &str) -> Retained<NSData> {
     NSData::with_bytes(anchor.as_bytes())
 }
@@ -277,19 +277,27 @@ define_class!(
         fn enumerate_items(
             &self,
             observer: &ProtocolObject<dyn NSFileProviderEnumerationObserver>,
-            _page: &NSData,
+            page: &NSData,
         ) {
             let c = self.ivars();
+            let suggested = observer
+                .respondsToSelector(sel!(suggestedPageSize))
+                // SAFETY: an optional property of the protocol, which the
+                // observer just said it has.
+                .then(|| unsafe { observer.suggestedPageSize() });
             let asked = Request::List {
                 domain: c.domain.clone(),
                 container: c.id.clone(),
+                page: page_of(&page.to_vec()),
+                limit: Some(page_size(suggested)),
             };
             match ipc::ask(&asked) {
-                Ok(Reply::Items { items: list }) => {
+                Ok(Reply::Items { items: list, next }) => {
+                    let next = next.map(|n| NSData::with_bytes(n.as_bytes()));
                     // SAFETY: protocol calls with valid arguments.
                     unsafe {
                         observer.didEnumerateItems(&items(list));
-                        observer.finishEnumeratingUpToPage(None);
+                        observer.finishEnumeratingUpToPage(next.as_deref());
                     }
                 }
                 other => {
@@ -315,15 +323,22 @@ define_class!(
                 unsafe { observer.finishEnumeratingWithError(&e) };
                 return;
             };
+            let suggested = observer
+                .respondsToSelector(sel!(suggestedBatchSize))
+                // SAFETY: an optional property of the protocol, which the
+                // observer just said it has.
+                .then(|| unsafe { observer.suggestedBatchSize() });
             let asked = Request::Changes {
                 domain: self.ivars().domain.clone(),
                 anchor: from,
+                limit: Some(page_size(suggested)),
             };
             match ipc::ask(&asked) {
                 Ok(Reply::Changes {
                     updated,
                     deleted,
                     anchor,
+                    more,
                 }) => {
                     let gone: Vec<Retained<NSString>> =
                         deleted.iter().map(|id| NSString::from_str(id)).collect();
@@ -339,7 +354,7 @@ define_class!(
                         }
                         observer.finishEnumeratingChangesUpToSyncAnchor_moreComing(
                             &anchor_data(&anchor),
-                            false,
+                            more,
                         );
                     }
                 }

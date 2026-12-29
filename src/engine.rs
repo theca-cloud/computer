@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use theca_client::{Cancel, Client, Error, FeedMessage};
 use theca_common::api;
@@ -23,7 +23,7 @@ use crate::ops;
 use crate::plan::{Action, Input, plan};
 use crate::progress::{Counts, Tally};
 use crate::state::{
-    Account, Mode, NewLibraries, Offer, Pair, RemoteState, State, StateError, Stop, Update,
+    Account, Entry, Mode, NewLibraries, Offer, Pair, RemoteState, State, StateError, Stop, Update,
 };
 
 /// A full scan even without any sign of change: watchers drop events.
@@ -39,10 +39,15 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// and how often it writes that to the state (for `theca status`).
 const SAY_EVERY: Duration = Duration::from_millis(250);
 const WRITE_EVERY: Duration = Duration::from_secs(1);
+/// How many times in a row the feed's changes go unread before a notice says
+/// so: their pairs wait for them (`rounds`, catching up). A blip stays in the
+/// log.
+const SAY_AFTER: u32 = 3;
 /// A round asking for another (a file still being written, the network).
 const RETRY: Duration = Duration::from_secs(5);
-/// How long a node changed by this client is checked against the server
-/// before a remote state about it is believed (it may predate the change).
+/// A node changed by this client is checked against the server before a
+/// remote state about it is believed (it may predate the change): until the
+/// feed has shown it as it was left, and at least this long.
 const RECENT: Duration = Duration::from_secs(60);
 /// Local deletions wait until they have been held this long (from the first
 /// round that saw them) and the folder has been this quiet: `rm -rf` deletes
@@ -89,6 +94,9 @@ pub struct Handle {
     /// How soon a pair stopped for its folder is looked at again when nothing
     /// there changed (`RECHECK`; the tests give theirs).
     pub recheck: Duration,
+    /// How long, at least, what this client changed is checked against the
+    /// server (`RECENT`; the tests give theirs).
+    pub recent: Duration,
 }
 
 impl Handle {
@@ -109,6 +117,7 @@ impl Default for Handle {
             #[cfg(any(target_os = "linux", windows))]
             drives: Arc::default(),
             recheck: RECHECK,
+            recent: RECENT,
         }
     }
 }
@@ -124,6 +133,52 @@ fn recheck_due(
     recheck: Duration,
 ) -> bool {
     memo.is_none_or(|(seen, at)| seen != here || now.saturating_duration_since(*at) >= recheck)
+}
+
+/// A node this client changed, still checked against the server.
+#[derive(Debug, Clone, Copy)]
+struct Changed {
+    at: Instant,
+    /// The feed has shown it as this client left it.
+    shown: bool,
+}
+
+impl Changed {
+    fn at(at: Instant) -> Self {
+        Self { at, shown: false }
+    }
+
+    /// Both are needed to end it: a message may be read hours after the
+    /// change (a long round before it), so time alone says nothing. The clock
+    /// is given: the tests drive it.
+    fn protects(&self, now: Instant, at_least: Duration) -> bool {
+        !self.shown || now.saturating_duration_since(self.at) < at_least
+    }
+}
+
+/// Nodes this client has just changed: protected anew, shown or not before.
+fn note_changed(recent: &mut HashMap<Uuid, Changed>, nodes: &[Uuid], at: Instant) {
+    recent.extend(nodes.iter().map(|node| (*node, Changed::at(at))));
+}
+
+/// Whether a failed question about a message is asked again: what is worth it
+/// for any request, and an answer lost or unreadable (cut halfway, which
+/// `transient` doesn't count).
+fn ask_again(e: &Error) -> bool {
+    e.transient() || matches!(e, Error::Http(_) | Error::Decode(_))
+}
+
+/// Whether a remote state shows a node as its entry has it (where, under which
+/// name, at which version), or gone and no entry: as this client left it.
+// ponytail: renamed `a` to `b` and back to `a`, both messages read later than
+// `RECENT`, the first looks like the confirmation and `b` can come back for a
+// moment. Closing it needs the event's number in the server's answers.
+fn shows(state: Option<&RemoteState>, entry: Option<&Entry>) -> bool {
+    match (state, entry) {
+        (Some(s), Some(e)) => s.parent == e.parent && s.name == e.name && s.version == e.version,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// What a library new to an account came to.
@@ -354,7 +409,7 @@ struct Follower {
     /// The local deletions each pair's rounds hold back before trashing them.
     holds: Holds,
     /// Nodes this client changed lately, per pair.
-    recent: HashMap<i64, HashMap<Uuid, Instant>>,
+    recent: HashMap<i64, HashMap<Uuid, Changed>>,
     /// Each running pair's folder held open (its rename is followed) and its
     /// watcher.
     roots: HashMap<i64, std::fs::File>,
@@ -369,6 +424,8 @@ struct Follower {
     stopped_at: HashMap<i64, (Option<String>, Instant)>,
     /// How long a stopped pair's memo holds before it is looked at again.
     recheck: Duration,
+    /// How long, at least, a node stays in `recent` (`Handle::recent`).
+    recent_for: Duration,
     /// Pairs whose marker was looked at since this engine started: once each,
     /// never again while it runs.
     marked: HashSet<i64>,
@@ -519,6 +576,7 @@ async fn follow(
         materializing: Default::default(),
         stopped_at: HashMap::new(),
         recheck: handle.recheck,
+        recent_for: handle.recent,
         marked: HashSet::new(),
         stopping: shutdown.clone(),
         cancel,
@@ -548,20 +606,12 @@ async fn follow(
             }
         });
     }
-    let after: BTreeMap<Uuid, api::Position> = f
-        .pairs()?
-        .iter()
-        .filter_map(|p| {
-            p.position.map(|seq| {
-                let event = p.position_event;
-                (p.library, api::Position::Event { seq, event })
-            })
-        })
-        .collect();
-    let mut feed = Box::pin(f.client.events(after));
+    let mut feed = Box::pin(f.feed(Duration::ZERO)?);
     let mut woken = handle.woken.subscribe();
     // The feed's notices of an earlier attempt end with its first message.
     let mut answered = false;
+    // Messages of changes that couldn't be read, in a row.
+    let mut unread = 0;
     loop {
         f.watch()?;
         tokio::select! {
@@ -578,7 +628,30 @@ async fn follow(
                     if !std::mem::replace(&mut answered, true) {
                         f.state.clear_feed_notices(f.account.id)?;
                     }
-                    f.changes(changes).await?
+                    match f.changes(changes).await {
+                        // The server couldn't be asked about a node, or a
+                        // folder's tree: this message isn't recorded. The feed
+                        // is opened again from the recorded positions, and the
+                        // server sends the changes again, as they are then.
+                        Err(EngineError::Client(e)) if ask_again(&e) => {
+                            tracing::warn!("the feed's changes not read, asked again: {e}");
+                            unread += 1;
+                            if unread == SAY_AFTER {
+                                let said = format!(
+                                    "the server's changes couldn't be read, asked again every 5 s: {e}"
+                                );
+                                f.state.notify_feed(f.account.id, &said)?;
+                            }
+                            feed.set(f.feed(RETRY)?);
+                        }
+                        done => {
+                            done?;
+                            if unread >= SAY_AFTER {
+                                f.state.clear_feed_notices(f.account.id)?;
+                            }
+                            unread = 0;
+                        }
+                    }
                 }
                 Some(Err(e)) => {
                     if matches!(e.code(), Some("unauthenticated")) {
@@ -616,6 +689,32 @@ async fn follow(
 }
 
 impl Follower {
+    /// The event feed from the pairs' recorded positions (and, read again,
+    /// from where it announced every other library: one paired meanwhile must
+    /// not start at its latest event), asked for after `wait`: inside the stream, so the engine's loop goes on meanwhile.
+    fn feed(
+        &self,
+        wait: Duration,
+    ) -> Result<impl Stream<Item = Result<FeedMessage, Error>> + use<>, StateError> {
+        let mut after: BTreeMap<Uuid, api::Position> = self
+            .positions
+            .iter()
+            .map(|(library, position)| (*library, *position))
+            .collect();
+        after.extend(self.pairs()?.iter().filter_map(|p| {
+            p.position.map(|seq| {
+                let event = p.position_event;
+                (p.library, api::Position::Event { seq, event })
+            })
+        }));
+        let events = self.client.events(after);
+        Ok(futures::stream::once(async move {
+            tokio::time::sleep(wait).await;
+            events
+        })
+        .flatten())
+    }
+
     fn heard(&mut self, pair: i64) {
         self.dirty.insert(pair);
     }
@@ -1485,7 +1584,7 @@ impl Follower {
             if list.is_empty() && position.is_none() {
                 continue;
             }
-            self.check_recent(p.id, &mut list).await;
+            self.check_recent(p.id, &mut list).await?;
             // A folder this pair doesn't know: its content isn't in the feed
             // (a copy, a restore, an arrival): its tree is listed.
             let mut listed = Vec::new();
@@ -1509,17 +1608,28 @@ impl Follower {
         Ok(())
     }
 
-    /// Remote states about nodes this client just changed may predate the
-    /// change: the server is asked for the node as it is now. Not found while
+    /// Remote states about nodes this client changed may predate the change:
+    /// one that shows the node as it was left is that change's own message,
+    /// and for any other the server is asked for the node as it is now (an
+    /// error fails the message: neither state is believed). Not found while
     /// the feed said it exists: no state at all, neither the old one nor
     /// "gone" (its library may only be in the trash, a deleted file would be
     /// deleted locally): a later message says what became of it.
-    async fn check_recent(&mut self, pair: i64, list: &mut Vec<(Uuid, Option<RemoteState>)>) {
+    async fn check_recent(
+        &mut self,
+        pair: i64,
+        list: &mut Vec<(Uuid, Option<RemoteState>)>,
+    ) -> Result<(), EngineError> {
+        let (now, at_least) = (Instant::now(), self.recent_for);
         let recent = self.recent.entry(pair).or_default();
-        recent.retain(|_, at| at.elapsed() < RECENT);
+        recent.retain(|_, changed| changed.protects(now, at_least));
         let mut unknown = HashSet::new();
         for (node, state) in list.iter_mut() {
-            if !recent.contains_key(node) {
+            let Some(changed) = recent.get_mut(node) else {
+                continue;
+            };
+            if shows(state.as_ref(), self.state.entry(pair, *node)?.as_ref()) {
+                changed.shown = true;
                 continue;
             }
             match self.client.node(*node).await {
@@ -1536,10 +1646,12 @@ impl Follower {
                 Err(Error::Api { status: 404, .. }) if state.is_some() => {
                     unknown.insert(*node);
                 }
-                Err(_) => {}
+                Err(Error::Api { status: 404, .. }) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         list.retain(|(node, _)| !unknown.contains(node));
+        Ok(())
     }
 
     /// A folder's tree, as remote states.
@@ -1788,9 +1900,7 @@ impl Follower {
         let outcome =
             transferring(&self.state, p.id, tally.as_ref(), executor.run(plan, &scan)).await?;
         let recent = self.recent.entry(p.id).or_default();
-        for node in &outcome.touched {
-            recent.insert(*node, Instant::now());
-        }
+        note_changed(recent, &outcome.touched, Instant::now());
         if !outcome.trashed.is_empty() {
             let undo: Vec<String> = outcome.trashed.iter().map(Uuid::to_string).collect();
             self.state.notify(
@@ -2311,6 +2421,71 @@ mod tests {
         assert!(due(Some(&memo), &None, 0), "it is gone");
         // A clock that runs back is never due on its own.
         assert!(!recheck_due(Some(&memo), &here, start, recheck));
+    }
+
+    /// A node this client changed stays checked until the feed has shown it
+    /// and the delay has passed, both; changed again, it starts over
+    /// (theca/computer#194).
+    #[test]
+    fn a_change_is_protected_until_shown_and_old_enough() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let (delay, node) = (s(60), Uuid::from_u128(1));
+        let mut recent = HashMap::new();
+        note_changed(&mut recent, &[node], t);
+        assert!(recent[&node].protects(t + s(3600), delay), "never shown");
+        recent.get_mut(&node).unwrap().shown = true;
+        assert!(recent[&node].protects(t + s(59), delay), "shown, still new");
+        assert!(!recent[&node].protects(t + s(60), delay));
+        note_changed(&mut recent, &[node], t + s(100));
+        let again = recent[&node];
+        assert!(
+            again.protects(t + s(3600), delay),
+            "shown before, not since"
+        );
+    }
+
+    /// What shows a node as this client left it: where, under which name and at
+    /// which version its entry has it, or gone and no entry.
+    #[test]
+    fn a_node_is_shown_only_as_it_was_left() {
+        let id = Uuid::from_u128;
+        let entry = Entry {
+            node: id(1),
+            parent: id(2),
+            name: "a".into(),
+            is_file: true,
+            version: Some(id(3)),
+            size: 1,
+            mtime: 1,
+            file_id: None,
+        };
+        let left = RemoteState {
+            parent: id(2),
+            name: "a".into(),
+            is_file: true,
+            version: Some(id(3)),
+            size: 1,
+            modified: None,
+        };
+        assert!(shows(Some(&left), Some(&entry)));
+        assert!(shows(None, None), "deleted here, gone there");
+        let moved = RemoteState {
+            parent: id(4),
+            ..left.clone()
+        };
+        let renamed = RemoteState {
+            name: "b".into(),
+            ..left.clone()
+        };
+        let edited = RemoteState {
+            version: Some(id(5)),
+            ..left.clone()
+        };
+        for other in [&moved, &renamed, &edited] {
+            assert!(!shows(Some(other), Some(&entry)), "{other:?}");
+        }
+        assert!(!shows(Some(&left), None), "deleted here, there still");
+        assert!(!shows(None, Some(&entry)), "here, gone there");
     }
 
     /// Watcher events below an ignored folder the last scan skipped start no

@@ -15,12 +15,18 @@ use theca::state::NewLibraries;
 use theca::state::Stop;
 
 fn theca(state: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_theca"))
-        .arg("--state")
-        .arg(state)
-        .args(args)
-        .output()
-        .unwrap()
+    theca_with(state, args, |c| c)
+}
+
+/// `theca`, its command changed by `set` (an output replaced).
+fn theca_with(
+    state: &Path,
+    args: &[&str],
+    set: impl FnOnce(&mut Command) -> &mut Command,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_theca"));
+    command.arg("--state").arg(state).args(args);
+    set(&mut command).output().unwrap()
 }
 
 fn code(output: &Output) -> u8 {
@@ -41,6 +47,101 @@ fn usage_and_errors() {
         exit::ERROR,
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A pipe whose reader has gone before anything was written: what `head`
+/// leaves a command that goes on printing.
+fn unread() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+/// A reader that stops early (`theca status | head`) is no error: nothing
+/// panics, and the exit code is the command's own (theca/computer#189).
+#[test]
+fn a_reader_that_left_is_no_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.sqlite");
+    let out = theca_with(&state, &["status"], |c| c.stdout(unread()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), 0, "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// A command that fails by itself keeps its own code, its output lost or not:
+/// `status` of a stopped folder still says 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_command_keeps_its_code_without_its_output() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.stop().await;
+    a.state()
+        .set_stopped(a.pair().id, Some(&Stop::LibraryDeleted))
+        .unwrap();
+    let out = theca_with(&a.state_path, &["status"], |c| c.stdout(unread()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), exit::NOT_SYNCING, "{stderr}");
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = theca_with(&a.state_path, &["status"], |c| c.stdout(full));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), exit::NOT_SYNCING, "{stderr}");
+        assert!(stderr.contains("stopped syncing"), "{stderr}");
+    }
+}
+
+/// Nor is an error output nobody reads: an error keeps its code.
+#[test]
+fn an_error_nobody_reads_keeps_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.sqlite");
+    let args = ["remove-account", "nobody@example.com"];
+    let out = theca_with(&state, &args, |c| c.stderr(unread()));
+    assert_eq!(code(&out), exit::ERROR);
+}
+
+/// A command whose reader left finishes its work: `pause` says each folder as
+/// it pauses it, and pauses them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_whose_reader_left_does_its_work() {
+    let w = world().await;
+    let mut a = w.device("a").await;
+    a.stop().await;
+    let state = a.state();
+    let mut second = a.pair();
+    second.library = uuid::Uuid::now_v7();
+    second.root = uuid::Uuid::now_v7();
+    second.path = a.folder.parent().unwrap().join("second");
+    state.add_pair(&second).unwrap();
+    let out = theca_with(&a.state_path, &["pause"], |c| c.stdout(unread()));
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let paused: Vec<bool> = state.pairs().unwrap().iter().map(|p| p.paused).collect();
+    assert_eq!(paused, [true, true]);
+}
+
+/// Output that can't be written for another reason (a full disk) is an error
+/// that says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.sqlite");
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = theca_with(&state, &["status"], |c| c.stdout(full));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), exit::ERROR, "{stderr}");
+    assert!(
+        stderr.contains("the output couldn't be written: No space left on device"),
+        "{stderr}"
     );
 }
 

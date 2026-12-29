@@ -1646,3 +1646,287 @@ async fn a_stop_keeps_its_reason() {
     let stops = a.notices().iter().filter(|n| n.contains("stopped")).count();
     assert_eq!(stops, 1, "{:?}", a.notices());
 }
+
+/// theca/computer#194: a message of the feed that predates a change made here,
+/// read after it (a long round before it), never undoes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_message_never_undoes_a_rename() {
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    a.write("x.txt", "one");
+    wire.message_held().await;
+    a.records("x.txt").await;
+    std::fs::rename(a.path("x.txt"), a.path("y.txt")).unwrap();
+    eventually("renamed on the server", || async {
+        w.remote(&w.library).await.contains_key("y.txt")
+    })
+    .await;
+    w.let_one_through(&wire, &a).await;
+    assert_eq!(a.read("y.txt").await.as_deref(), Some("one"));
+    assert!(!a.has("x.txt").await, "the old name came back");
+}
+
+/// The same for an edit: the old content never comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_message_never_undoes_an_edit() {
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    a.write("x.txt", "one");
+    wire.message_held().await;
+    a.records("x.txt").await;
+    a.write("x.txt", "two two");
+    eventually("edited on the server", || async {
+        w.remote(&w.library).await["x.txt"].as_deref() == Some(b"two two")
+    })
+    .await;
+    w.let_one_through(&wire, &a).await;
+    assert_eq!(a.read("x.txt").await.as_deref(), Some("two two"));
+}
+
+/// A file protected here still takes what another device did to it: the
+/// message that says so differs from what was left, and the server is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_s_change_of_a_protected_file_arrives() {
+    let (w, wire) = world_cut().await;
+    w.upload(&w.library, "keep.txt", b"k").await;
+    let a = w.device("a").await;
+    a.arrives("keep.txt").await;
+    wire.hold_feed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    a.write("x.txt", "one");
+    wire.message_held().await;
+    a.records("x.txt").await;
+    let entries = a.state().entries(a.pair().id).unwrap();
+    let e = entries.iter().find(|e| e.name == "x.txt").unwrap();
+    theca_client::upload(
+        &w.admin,
+        &theca_client::MemorySource(b"theirs".to_vec()),
+        theca_client::Target::Version {
+            library: w.library.id,
+            file: e.node,
+            base: e.version,
+        },
+        &theca_client::UploadOptions::default(),
+        |_| {},
+        &theca_client::Cancel::default(),
+    )
+    .await
+    .unwrap();
+    wire.hold_feed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("their version", || async {
+        a.read("x.txt").await.as_deref() == Some("theirs")
+    })
+    .await;
+}
+
+/// The server can't be asked about a protected node (theca/computer#194):
+/// nothing is undone and no notice is written, and once it can, nothing that
+/// happened meanwhile was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_fails_undoes_nothing_and_loses_nothing() {
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    a.write("x.txt", "one");
+    wire.message_held().await;
+    a.records("x.txt").await;
+    let entries = a.state().entries(a.pair().id).unwrap();
+    let x = entries.iter().find(|e| e.name == "x.txt").unwrap().node;
+    std::fs::rename(a.path("x.txt"), a.path("y.txt")).unwrap();
+    eventually("renamed on the server", || async {
+        w.remote(&w.library).await.contains_key("y.txt")
+    })
+    .await;
+    let feeds = wire.feeds.load(std::sync::atomic::Ordering::SeqCst);
+    wire.refuse_node(Some(x));
+    wire.permits
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Read again (or, the old state believed, the old name back).
+    eventually("the feed read again", || async {
+        wire.feeds.load(std::sync::atomic::Ordering::SeqCst) > feeds || a.has("x.txt").await
+    })
+    .await;
+    assert_eq!(a.read("y.txt").await.as_deref(), Some("one"));
+    assert!(!a.has("x.txt").await, "the old name came back");
+    assert!(a.notices().is_empty(), "{:?}", a.notices());
+
+    wire.refuse_node(None);
+    w.upload(&w.library, "other.txt", b"o").await;
+    wire.hold_feed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    a.arrives("other.txt").await;
+    assert!(!a.has("x.txt").await, "the old name came back");
+}
+
+/// The listing of a folder the pair doesn't know fails: no stop and no
+/// notice, and the folder arrives once the feed is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_whose_listing_fails_arrives_later() {
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    let made = w
+        .admin
+        .create_folders(w.library.root, &["f".into()])
+        .await
+        .unwrap();
+    theca_client::upload(
+        &w.admin,
+        &theca_client::MemorySource(b"in".to_vec()),
+        theca_client::Target::New {
+            library: w.library.id,
+            parent: made[0].id,
+            name: theca_common::name::Name::new("in.txt").unwrap(),
+        },
+        &theca_client::UploadOptions::default(),
+        |_| {},
+        &theca_client::Cancel::default(),
+    )
+    .await
+    .unwrap();
+    wire.refuse_listing(Some(made[0].id));
+    wire.hold_feed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("the listing cut", || async {
+        wire.refused.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    wire.refuse_listing(None);
+    // An engine stopped by it would say so until it is started again.
+    eventually("the folder's file", || async {
+        assert!(a.notices().is_empty(), "{:?}", a.notices());
+        a.has("f/in.txt").await
+    })
+    .await;
+}
+
+/// A library added while the feed waits to be read again (theca/computer#194):
+/// read from where it was announced, or its new pair would look behind for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_added_while_the_feed_waits_goes_on() {
+    let (w, wire) = world_cut().await;
+    let admin = w.admin.clone();
+    let two = admin.create_library(w.organization, "Two").await.unwrap();
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    let made = w
+        .admin
+        .create_folders(w.library.root, &["f".into()])
+        .await
+        .unwrap();
+    wire.refuse_listing(Some(made[0].id));
+    wire.hold_feed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("the listing cut", || async {
+        wire.refused.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    let folder = a.folder.with_file_name("Two");
+    theca::ops::add(
+        &a.state(),
+        &a.account,
+        &two.id.to_string(),
+        Some(folder.clone()),
+        false,
+        theca::state::Mode::Sync,
+    )
+    .await
+    .unwrap();
+    std::fs::write(folder.join("first.txt"), "1").unwrap();
+    settle(&folder.join("first.txt"));
+    a.handle.wake();
+    eventually("the new pair's first file", || async {
+        w.remote(&two).await.contains_key("first.txt")
+    })
+    .await;
+    wire.refuse_listing(None);
+    a.arrives("f").await;
+    std::fs::write(folder.join("second.txt"), "2").unwrap();
+    settle(&folder.join("second.txt"));
+    eventually("a file saved later", || async {
+        w.remote(&two).await.contains_key("second.txt")
+    })
+    .await;
+}
+
+/// An answer lost halfway (theca/computer#194), a node's or a folder's
+/// listing, is asked again like one that never came: nothing stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_cut_halfway_is_asked_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    wire.halve.store(true, SeqCst);
+
+    // A folder's listing.
+    let made = w
+        .admin
+        .create_folders(w.library.root, &["f".into()])
+        .await
+        .unwrap();
+    wire.refuse_listing(Some(made[0].id));
+    wire.permits.fetch_add(1, SeqCst);
+    eventually("the listing cut", || async {
+        wire.refused.load(SeqCst) > 0
+    })
+    .await;
+    wire.refuse_listing(None);
+    wire.hold_feed.store(false, SeqCst);
+    eventually("the folder", || async {
+        assert!(a.notices().is_empty(), "{:?}", a.notices());
+        a.has("f").await
+    })
+    .await;
+
+    // The question about a protected node.
+    wire.arrived.store(0, SeqCst);
+    wire.hold_feed.store(true, SeqCst);
+    a.write("x.txt", "one");
+    wire.message_held().await;
+    a.records("x.txt").await;
+    let entries = a.state().entries(a.pair().id).unwrap();
+    let x = entries.iter().find(|e| e.name == "x.txt").unwrap().node;
+    std::fs::rename(a.path("x.txt"), a.path("y.txt")).unwrap();
+    eventually("renamed on the server", || async {
+        w.remote(&w.library).await.contains_key("y.txt")
+    })
+    .await;
+    let cuts = wire.refused.load(SeqCst);
+    wire.refuse_node(Some(x));
+    wire.permits.fetch_add(1, SeqCst);
+    eventually("the answer cut", || async {
+        wire.refused.load(SeqCst) > cuts
+    })
+    .await;
+    wire.refuse_node(None);
+    wire.hold_feed.store(false, SeqCst);
+    w.upload(&w.library, "other.txt", b"o").await;
+    eventually("another's file", || async {
+        assert!(a.notices().is_empty(), "{:?}", a.notices());
+        a.has("other.txt").await
+    })
+    .await;
+}
+
+/// A question that keeps failing holds the pair back, so it is said after a
+/// few tries, until the message is read (theca/computer#194).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_keeps_failing_is_said() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, false).await;
+    let made = w
+        .admin
+        .create_folders(w.library.root, &["f".into()])
+        .await
+        .unwrap();
+    wire.refuse_listing(Some(made[0].id));
+    wire.hold_feed.store(false, SeqCst);
+    // Three tries, `RETRY` apart.
+    eventually_within(60, "said", || async {
+        a.notices().iter().any(|n| n.contains("couldn't be read"))
+    })
+    .await;
+    assert!(wire.refused.load(SeqCst) >= 3, "said too soon");
+    wire.refuse_listing(None);
+    a.arrives("f").await;
+    eventually("no longer said", || async { a.notices().is_empty() }).await;
+}

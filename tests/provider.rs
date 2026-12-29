@@ -27,25 +27,27 @@ async fn the_app_answers_the_extension() {
     w.converge(&[&s]).await;
 
     // A Mac's drive: no engine of its own here, its entries from a listing.
-    let d = w.device_for("mac", &w.library, false).await;
-    let state = Arc::new(d.state());
-    let pair = d.pair();
-    let client = theca::ops::client(&d.account).unwrap();
-    let listed = theca::engine::tree(&client, pair.root).await.unwrap();
-    state
-        .record_remote(pair.id, &listed, Some(api::Position::Seq(1)))
-        .unwrap();
-    assert!(apply_remote(&state, &pair).unwrap());
+    let (dir, state_path, account) = w.logged_in("mac").await;
+    let state = Arc::new(theca::state::State::open(&state_path).unwrap());
     let provider = Provider::default();
-    let uuid = state.pair_uuid(pair.id).unwrap().unwrap();
-    provider.serve(&pair, uuid, client, state.clone(), Default::default(), true);
     let domain = domain_of(&state).unwrap().id;
+    let (pair, uuid) = drive_of(
+        &w,
+        &state,
+        &account,
+        &w.library,
+        dir.path().join("Docs"),
+        &provider,
+    )
+    .await;
     let ask = |r: Request| provider.answer(r);
 
     // The domain's root lists the drives, each a folder named as its own.
-    let Reply::Items { items: drives } = ask(Request::List {
+    let Reply::Items { items: drives, .. } = ask(Request::List {
         domain: domain.clone(),
         container: ROOT.into(),
+        page: None,
+        limit: None,
     })
     .await
     else {
@@ -56,9 +58,11 @@ async fn the_app_answers_the_extension() {
     assert_eq!(drive.id, item_id(uuid, None));
     assert_eq!(drive.name, pair.path.file_name().unwrap().to_string_lossy());
     assert!(drive.folder && drive.fixed && drive.parent == ROOT);
-    let Reply::Items { items: root } = ask(Request::List {
+    let Reply::Items { items: root, .. } = ask(Request::List {
         domain: domain.clone(),
         container: drive.id.clone(),
+        page: None,
+        limit: None,
     })
     .await
     else {
@@ -72,13 +76,9 @@ async fn the_app_answers_the_extension() {
     let a = root.iter().find(|i| i.name == "a.txt").unwrap().clone();
     let folder = root.iter().find(|i| i.name == "d").unwrap().clone();
     assert!(!a.folder && a.size == 5 && folder.folder);
-    let Reply::Anchor { anchor } = ask(Request::Anchor {
-        domain: domain.clone(),
-    })
-    .await
-    else {
-        panic!("no anchor");
-    };
+    // The system's first changes: the drive and all it holds.
+    let (updated, _, anchor) = changes(&provider, &domain, "", 200).await;
+    assert_eq!(updated.len(), 4, "{updated:?}");
 
     // Finder's Always Keep on This Mac on a folder: kept itself, what is below kept;
     // the drive itself, or an item not in the library, refused, and then
@@ -95,8 +95,8 @@ async fn the_app_answers_the_extension() {
         let ask = &ask;
         let domain = domain.clone();
         async move {
-            match ask(Request::List { domain, container }).await {
-                Reply::Items { items } => items,
+            match ask(list_all(domain, container)).await {
+                Reply::Items { items, .. } => items,
                 other => panic!("no listing: {other:?}"),
             }
         }
@@ -128,6 +128,7 @@ async fn the_app_answers_the_extension() {
     let Reply::Changes { updated, .. } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: anchor.clone(),
+        limit: None,
     })
     .await
     else {
@@ -186,9 +187,11 @@ async fn the_app_answers_the_extension() {
     })
     .await;
     assert!(matches!(modified, Reply::Item(_)), "{modified:?}");
-    let Reply::Items { items: inside } = ask(Request::List {
+    let Reply::Items { items: inside, .. } = ask(Request::List {
         domain: domain.clone(),
         container: folder.id.clone(),
+        page: None,
+        limit: None,
     })
     .await
     else {
@@ -228,9 +231,11 @@ async fn the_app_answers_the_extension() {
         updated,
         deleted,
         anchor: now,
+        ..
     } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: anchor.clone(),
+        limit: None,
     })
     .await
     else {
@@ -242,6 +247,412 @@ async fn the_app_answers_the_extension() {
         ["a.txt", "c.txt", "d"].map(String::from).into()
     );
     assert_eq!(deleted, [new.id]);
+}
+
+fn list_all(domain: String, container: String) -> Request {
+    Request::List {
+        domain,
+        container,
+        page: None,
+        limit: None,
+    }
+}
+
+/// The changes past `anchor` asked `limit` at a time until no more follow, as
+/// the system asks: what was updated and deleted, and the last anchor. No page
+/// is over its limit, and no anchor over the system's 500 bytes.
+async fn changes(
+    provider: &Provider,
+    domain: &str,
+    anchor: &str,
+    limit: usize,
+) -> (Vec<Item>, Vec<String>, String) {
+    let mut anchor = anchor.to_owned();
+    let (mut updated, mut deleted) = (Vec::new(), Vec::new());
+    loop {
+        let reply = provider
+            .answer(Request::Changes {
+                domain: domain.to_owned(),
+                anchor: anchor.clone(),
+                limit: Some(limit),
+            })
+            .await;
+        let Reply::Changes {
+            updated: u,
+            deleted: d,
+            anchor: next,
+            more,
+        } = reply
+        else {
+            panic!("no changes: {reply:?}");
+        };
+        assert!(u.len() + d.len() <= limit, "{u:?} {d:?}");
+        assert!(next.len() <= 500, "{next}");
+        assert!(!more || next != anchor, "no progress past {anchor}");
+        updated.extend(u);
+        deleted.extend(d);
+        anchor = next;
+        if !more {
+            return (updated, deleted, anchor);
+        }
+    }
+}
+
+/// A folder listed `limit` at a time: its items, and how many pages.
+async fn listing(
+    provider: &Provider,
+    domain: &str,
+    container: &str,
+    limit: usize,
+) -> (Vec<Item>, usize) {
+    let (mut page, mut items, mut pages) = (None, Vec::new(), 0);
+    loop {
+        let reply = provider
+            .answer(Request::List {
+                domain: domain.to_owned(),
+                container: container.to_owned(),
+                page: page.clone(),
+                limit: Some(limit),
+            })
+            .await;
+        let Reply::Items { items: some, next } = reply else {
+            panic!("no listing: {reply:?}");
+        };
+        assert!(some.len() <= limit, "{some:?}");
+        items.extend(some);
+        pages += 1;
+        match next {
+            Some(next) => page = Some(next),
+            None => return (items, pages),
+        }
+    }
+}
+
+/// A Mac's drives handed to the system a page at a time (theca/computer#200):
+/// changes and listings, everything once; what changes or goes between two
+/// pages isn't lost; a deleted folder larger than a page is all reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_is_handed_over_in_pages() {
+    let w = world().await;
+    let s = w.device("sync").await;
+    for n in 0..5 {
+        s.write(&format!("d/{n}.txt"), "inside");
+    }
+    s.write("a.txt", "a");
+    s.write("b.txt", "b");
+    w.converge(&[&s]).await;
+
+    let (dir, state_path, account) = w.logged_in("pages").await;
+    let state = Arc::new(theca::state::State::open(&state_path).unwrap());
+    let provider = Provider::default();
+    let domain = domain_of(&state).unwrap().id;
+    let (pair, uuid) = drive_of(
+        &w,
+        &state,
+        &account,
+        &w.library,
+        dir.path().join("Docs"),
+        &provider,
+    )
+    .await;
+    let drive = item_id(uuid, None);
+
+    // The drive's folder, d, its five, and two files.
+    let (updated, deleted, anchor) = changes(&provider, &domain, "", 3).await;
+    assert_eq!(updated.len(), 9, "{updated:?}");
+    let ids: BTreeSet<&str> = updated.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids.len(), 9, "once each: {updated:?}");
+    assert!(ids.contains(drive.as_str()));
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert_eq!(
+        changes(&provider, &domain, &anchor, 3).await,
+        (Vec::new(), Vec::new(), anchor.clone())
+    );
+
+    let (top, pages) = listing(&provider, &domain, &drive, 2).await;
+    assert_eq!(pages, 2);
+    assert_eq!(
+        names(&top),
+        ["a.txt", "b.txt", "d"].map(String::from).into()
+    );
+    let folder = top.iter().find(|i| i.name == "d").unwrap().id.clone();
+    let (inside, pages) = listing(&provider, &domain, &folder, 2).await;
+    assert_eq!((inside.len(), names(&inside).len(), pages), (5, 5, 3));
+
+    // Two new files, then changed between the first page and the next: one
+    // renamed comes again, one deleted is reported.
+    let make = |name: &str| {
+        provider.answer(Request::Create {
+            domain: domain.clone(),
+            parent: drive.clone(),
+            name: name.into(),
+            folder: true,
+            contents: None,
+        })
+    };
+    let (Reply::Item(one), Reply::Item(two)) = (make("one").await, make("two").await) else {
+        panic!("not made");
+    };
+    let reply = provider
+        .answer(Request::Changes {
+            domain: domain.clone(),
+            anchor: anchor.clone(),
+            limit: Some(1),
+        })
+        .await;
+    let Reply::Changes {
+        updated,
+        anchor: between,
+        more: true,
+        ..
+    } = reply
+    else {
+        panic!("no first page: {reply:?}");
+    };
+    assert_eq!(updated[0].id, one.id);
+    let renamed = provider
+        .answer(Request::Modify {
+            domain: domain.clone(),
+            id: one.id.clone(),
+            base: None,
+            name: Some("renamed".into()),
+            parent: None,
+            contents: None,
+            used: None,
+        })
+        .await;
+    assert!(matches!(renamed, Reply::Item(_)), "{renamed:?}");
+    let gone = provider
+        .answer(Request::Delete {
+            domain: domain.clone(),
+            id: two.id.clone(),
+        })
+        .await;
+    assert_eq!(gone, Reply::Done);
+    let (updated, deleted, anchor) = changes(&provider, &domain, &between, 1).await;
+    assert_eq!(names(&updated), ["renamed".to_owned()].into());
+    assert_eq!(deleted, [two.id]);
+
+    // The folder deleted, larger than a page: all of it reported, over pages,
+    // every row of one number.
+    let gone = provider
+        .answer(Request::Delete {
+            domain: domain.clone(),
+            id: folder.clone(),
+        })
+        .await;
+    assert_eq!(gone, Reply::Done);
+    let (updated, deleted, anchor) = changes(&provider, &domain, &anchor, 2).await;
+    assert!(updated.is_empty(), "{updated:?}");
+    let expected: BTreeSet<String> = inside
+        .iter()
+        .map(|i| i.id.clone())
+        .chain([folder])
+        .collect();
+    assert_eq!(deleted.into_iter().collect::<BTreeSet<_>>(), expected);
+
+    // An old anchor, naming a drive that is none anymore: everything again,
+    // and that one said gone.
+    let old = uuid::Uuid::now_v7();
+    let (updated, deleted, _) =
+        changes(&provider, &domain, &format!("{uuid}:9,{old}:4"), 200).await;
+    assert_eq!(updated.len(), 4, "the drive and what is left: {updated:?}");
+    assert!(deleted.contains(&item_id(old, None)), "{deleted:?}");
+    assert!(!deleted.contains(&drive), "{deleted:?}");
+
+    // Not served anymore (signed out): what the state has of it still comes,
+    // as long as this process serves a drive; with none, it says so.
+    let other = w
+        .admin
+        .create_library(w.organization, "Other")
+        .await
+        .unwrap();
+    w.upload(&other, "o.txt", b"other").await;
+    let (_, other_uuid) = drive_of(
+        &w,
+        &state,
+        &account,
+        &other,
+        dir.path().join("Other"),
+        &provider,
+    )
+    .await;
+    let (.., anchor) = changes(&provider, &domain, &anchor, 200).await;
+    provider.forget(uuid);
+    let mut entry = state.entries(pair.id).unwrap()[0].clone();
+    entry.name = "while-away".into();
+    state.stamp(pair.id, &entry).unwrap();
+    let (updated, ..) = changes(&provider, &domain, &anchor, 200).await;
+    assert_eq!(names(&updated), ["while-away".to_owned()].into());
+    provider.forget(other_uuid);
+    for request in [
+        Request::Anchor {
+            domain: domain.clone(),
+        },
+        Request::Changes {
+            domain: domain.clone(),
+            anchor: anchor.clone(),
+            limit: None,
+        },
+    ] {
+        let reply = provider.answer(request).await;
+        assert!(
+            matches!(
+                &reply,
+                Reply::Error {
+                    code: theca_fileprovider::protocol::Code::ServerUnreachable,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+}
+
+/// More drives than an anchor naming each could hold (the system takes 500
+/// bytes, eleven of them): every one still receives its changes, and the
+/// drives folder itself comes in pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn thirty_drives_each_receive_their_changes() {
+    const DRIVES: usize = 30;
+    let w = world().await;
+    let (dir, state_path, account) = w.logged_in("many").await;
+    let state = Arc::new(theca::state::State::open(&state_path).unwrap());
+    let provider = Provider::default();
+    let domain = domain_of(&state).unwrap().id;
+    let mut drives = Vec::new();
+    for n in 0..DRIVES {
+        let library = w
+            .admin
+            .create_library(w.organization, &format!("Lib{n:02}"))
+            .await
+            .unwrap();
+        w.upload(&library, "f.txt", b"x").await;
+        let path = dir.path().join(&library.name);
+        drives.push(drive_of(&w, &state, &account, &library, path, &provider).await);
+    }
+    let (items, pages) = listing(&provider, &domain, ROOT, 7).await;
+    assert_eq!(
+        (items.len(), names(&items).len(), pages),
+        (DRIVES, DRIVES, 5)
+    );
+    let (updated, _, anchor) = changes(&provider, &domain, "", 7).await;
+    assert_eq!(updated.len(), 2 * DRIVES, "each drive's folder and file");
+
+    for (n, (_, uuid)) in drives.iter().enumerate() {
+        let reply = provider
+            .answer(Request::Create {
+                domain: domain.clone(),
+                parent: item_id(*uuid, None),
+                name: format!("in{n:02}"),
+                folder: true,
+                contents: None,
+            })
+            .await;
+        assert!(matches!(reply, Reply::Item(_)), "{reply:?}");
+    }
+    let (updated, ..) = changes(&provider, &domain, &anchor, 7).await;
+    assert_eq!(
+        names(&updated),
+        (0..DRIVES).map(|n| format!("in{n:02}")).collect()
+    );
+}
+
+/// An extension still running from before the update names no page nor limit;
+/// and a limit no process of ours would give is no more than a large one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_without_pages_is_answered() {
+    const ITEMS: usize = 201;
+    let w = world().await;
+    let names: Vec<String> = (0..ITEMS).map(|n| format!("{n:03}")).collect();
+    w.admin
+        .create_folders(w.library.root, &names)
+        .await
+        .unwrap();
+    let (dir, state_path, account) = w.logged_in("old").await;
+    let state = Arc::new(theca::state::State::open(&state_path).unwrap());
+    let provider = Provider::default();
+    let domain = domain_of(&state).unwrap().id;
+    let (_pair, uuid) = drive_of(
+        &w,
+        &state,
+        &account,
+        &w.library,
+        dir.path().join("Docs"),
+        &provider,
+    )
+    .await;
+
+    for limit in [None, Some(usize::MAX)] {
+        let reply = provider
+            .answer(Request::List {
+                domain: domain.clone(),
+                container: item_id(uuid, None),
+                page: None,
+                limit,
+            })
+            .await;
+        let Reply::Items { items, next: None } = reply else {
+            panic!("{limit:?}: not listed whole: {reply:?}");
+        };
+        assert_eq!(items.len(), ITEMS, "{limit:?}");
+    }
+    let reply = provider
+        .answer(Request::Changes {
+            domain,
+            anchor: String::new(),
+            limit: None,
+        })
+        .await;
+    let Reply::Changes {
+        updated,
+        more: true,
+        ..
+    } = reply
+    else {
+        panic!("no first page: {reply:?}");
+    };
+    assert_eq!(updated.len(), 200);
+}
+
+/// An anchor just past what this state gave (a state put back) expires, even
+/// when a drive still to be shown would take the numbers up to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anchor_past_the_state_expires_before_a_drive_is_shown() {
+    let w = world().await;
+    w.upload(&w.library, "a.txt", b"a").await;
+    let (dir, state_path, account) = w.logged_in("lost").await;
+    let state = Arc::new(theca::state::State::open(&state_path).unwrap());
+    let provider = Provider::default();
+    let domain = domain_of(&state).unwrap().id;
+    drive_of(
+        &w,
+        &state,
+        &account,
+        &w.library,
+        dir.path().join("Docs"),
+        &provider,
+    )
+    .await;
+
+    let past = state.drive_counter().unwrap() + 1;
+    let reply = provider
+        .answer(Request::Changes {
+            domain,
+            anchor: format!("2:{past}"),
+            limit: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            &reply,
+            Reply::Error {
+                code: theca_fileprovider::protocol::Code::SyncAnchorExpired,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
 }
 
 fn read(path: &std::path::Path) -> String {
@@ -321,9 +732,9 @@ async fn two_drives_are_folders_of_one_domain() {
         &provider,
     )
     .await;
-    // A drive the system was never told of isn't in the anchor, so that the
-    // first changes it asks for bring the drive's folder (a system that
-    // doesn't list the domain gets it that way).
+    // The first changes the system asks for bring the drive's folder, past
+    // any anchor it got before (a system that doesn't list the domain gets
+    // the drive that way).
     let first_anchor = match ask(Request::Anchor {
         domain: domain.clone(),
     })
@@ -332,10 +743,10 @@ async fn two_drives_are_folders_of_one_domain() {
         Reply::Anchor { anchor } => anchor,
         other => panic!("no anchor: {other:?}"),
     };
-    assert_eq!(first_anchor, "");
     let Reply::Changes { updated, .. } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: first_anchor,
+        limit: None,
     })
     .await
     else {
@@ -361,9 +772,11 @@ async fn two_drives_are_folders_of_one_domain() {
     )
     .await;
     assert_ne!(one_id, two_id);
-    let Reply::Items { items: drives } = ask(Request::List {
+    let Reply::Items { items: drives, .. } = ask(Request::List {
         domain: domain.clone(),
         container: ROOT.into(),
+        page: None,
+        limit: None,
     })
     .await
     else {
@@ -378,6 +791,7 @@ async fn two_drives_are_folders_of_one_domain() {
     } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: anchor_with_one.clone(),
+        limit: None,
     })
     .await
     else {
@@ -483,10 +897,12 @@ async fn two_drives_are_folders_of_one_domain() {
     let listed = ask(Request::List {
         domain: domain.clone(),
         container: item_id(one_id, None),
+        page: None,
+        limit: None,
     })
     .await;
     assert!(
-        matches!(&listed, Reply::Items { items } if items.len() == 1),
+        matches!(&listed, Reply::Items { items, .. } if items.len() == 1),
         "{listed:?}"
     );
     let into = dir.path().join("n.fetched");
@@ -522,6 +938,7 @@ async fn two_drives_are_folders_of_one_domain() {
     let Reply::Changes { deleted, .. } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: both.clone(),
+        limit: None,
     })
     .await
     else {
@@ -533,6 +950,7 @@ async fn two_drives_are_folders_of_one_domain() {
     let Reply::Changes { deleted, .. } = ask(Request::Changes {
         domain: domain.clone(),
         anchor: both.clone(),
+        limit: None,
     })
     .await
     else {
@@ -559,10 +977,11 @@ async fn two_drives_are_folders_of_one_domain() {
 
     // An anchor this app never gave, or from past this state's: the system
     // lists again.
-    for anchor in ["nonsense".to_owned(), format!("{one_id}:999999")] {
+    for anchor in ["nonsense".to_owned(), "2:999999".to_owned()] {
         let reply = ask(Request::Changes {
             domain: domain.clone(),
             anchor,
+            limit: None,
         })
         .await;
         assert!(
@@ -581,18 +1000,8 @@ async fn two_drives_are_folders_of_one_domain() {
     // looked yet): its folder is gone, and the call goes through (it failed,
     // and the system never heard of the removal).
     state.remove_pair(&one).unwrap();
-    let Reply::Changes {
-        deleted, anchor, ..
-    } = ask(Request::Changes {
-        domain: domain.clone(),
-        anchor: format!("{one_id}:0"),
-    })
-    .await
-    else {
-        panic!("no changes");
-    };
-    assert_eq!(deleted, [item_id(one_id, None)]);
-    assert_eq!(anchor, "");
+    let (_, deleted, _) = changes(&provider, &domain, &both, 200).await;
+    assert_eq!(deleted, [item_id(two_id, None), item_id(one_id, None)]);
 }
 
 /// The folders to read ahead below a folder (theca/computer#124): breadth

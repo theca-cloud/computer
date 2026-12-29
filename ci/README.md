@@ -7,7 +7,7 @@
 | Woodpecker, `.woodpecker/linux.yaml` (the CI server's Docker agents) | `scripts/ci.sh` on Linux amd64: deny, lint, the tests, the app driven through its window | every push, any branch |
 | the same workflow, its `mirror` step | `dev` force-pushed to `theca-cloud/computer` on GitHub | on `dev`, once those checks passed |
 | GitHub, `.github/workflows/test.yml` | `scripts/ci.sh lint` and `test` on `macos-15`, `windows-2025`, `ubuntu-22.04-arm` | every `dev` reaching GitHub; by hand |
-| Woodpecker, `.woodpecker/release.yaml` | `prod` pushed as GitHub's `main`, with the version tag | the tag `scripts/release.sh` creates, once `linux.yaml` passed on it |
+| Woodpecker, `.woodpecker/release.yaml` | `prod` pushed as GitHub's `main`, with the version tag, then the tag made on Gitea | the version commit on `prod`, once `linux.yaml` passed on it |
 | GitHub, `.github/workflows/release.yml` | the tests (`test.yml`), then the packages on five runners (`ci/package.sh`), then the GitHub release | that tag; by hand, without releasing |
 
 Feature branches never reach GitHub. GitHub's standard runners are free for public
@@ -66,7 +66,7 @@ ssh-keygen -t ed25519 -N '' -C woodpecker-computer -f /tmp/computer-mirror
 # Or on GitHub: theca-cloud/computer → Settings → Deploy keys, "Allow write access".
 gh repo deploy-key add /tmp/computer-mirror.pub -R theca-cloud/computer --allow-write --title woodpecker
 woodpecker-cli repo secret add --repository theca/computer --name github_deploy_key \
-  --value "$(cat /tmp/computer-mirror)" --event push --event tag
+  --value "$(cat /tmp/computer-mirror)" --event push
 rm /tmp/computer-mirror /tmp/computer-mirror.pub
 ```
 
@@ -152,7 +152,8 @@ manifest it serves, after seeing A refuse B signed by another key and stay A.
 index lists the `.deb` and `.rpm` files of the release and, on a tag, of the earlier releases
 that carry a `repository.tar.gz`, newest first while they fit in 5 GiB; nothing is rebuilt (the
 packages are the releases' own). A run by hand signs with a throwaway key and lists its own
-packages only. `repository.tar.gz` (attached to the release, so in its `SHA256SUMS`) holds
+packages only. The apt index covers `i386` and `armhf` with nothing in them: without them, apt
+says on a computer with either enabled that the repository doesn't support it. `repository.tar.gz` (attached to the release, so in its `SHA256SUMS`) holds
 `deb/dists/stable/…`, `rpm/<x86_64|aarch64>/repodata/…`, the four files a user fetches to add
 the repository (`theca.sources`, `theca.gpg`, `theca.repo`, `RPM-GPG-KEY-theca`) and
 `files.txt`: one line a package, `<release> <asset name> <path in the tree>` (`deb/pool/<release>/…`,

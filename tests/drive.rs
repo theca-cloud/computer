@@ -1646,3 +1646,26 @@ async fn a_drive_unreadable_for_a_moment_resumes() {
     .await;
     d.stop().await;
 }
+
+/// theca/computer#194: a message of the feed that predates a deletion made
+/// here, read after it, never brings the file back.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_message_never_brings_a_deleted_file_back() {
+    if !fuse() {
+        return;
+    }
+    let (w, wire) = world_cut().await;
+    let a = w.device_with_a_held_feed(&wire, true).await;
+    a.write_to("x.txt", "one").await;
+    wire.message_held().await;
+    a.records("x.txt").await;
+    let x = a.path("x.txt");
+    in_drive("deleted", move || std::fs::remove_file(x).unwrap()).await;
+    eventually("trashed on the server", || async {
+        !w.remote(&w.library).await.contains_key("x.txt")
+    })
+    .await;
+    w.let_one_through(&wire, &a).await;
+    assert!(!a.has("x.txt").await, "the deleted file came back");
+}

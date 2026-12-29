@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.1] - 2026-12-29
+
+### Fixes
+
+- **keychain**: Every keychain call runs on one thread
+- **deps**: Make the dependency audit pass again (#202)
+- **drive**: A Mac's drive keeps syncing after a large batch of changes (theca/computer#200)
+- No panic when output is cut off, no apt notice about i386 (theca/computer#189, theca/computer#192)
+- **sync**: A change made here is no longer undone by a late message (theca/computer#194)
+
+### Build and CI
+
+- Release from prod, and let CI make the version tag
+
 ## [1.8.0] - 2026-12-22
 
 ### Features

@@ -306,6 +306,68 @@ pub struct Wire {
     /// Bytes all of them may still carry before stalling, until raised (a
     /// transfer stalled once some of it went through).
     pub budget: AtomicUsize,
+    /// The feed's `changes` messages wait here, each for a permit (the
+    /// `libraries` message and the pings pass).
+    pub hold_feed: AtomicBool,
+    pub permits: AtomicUsize,
+    /// `changes` messages that reached the proxy while the feed was held (a
+    /// held one stops what follows it on its connection).
+    pub arrived: AtomicUsize,
+    /// A request whose line starts so is cut, unanswered.
+    pub refuse: Mutex<Option<String>>,
+    /// Requests cut so.
+    pub refused: AtomicUsize,
+    /// Such a request reaches the server, and its answer is cut near its end.
+    pub halve: AtomicBool,
+    /// Connections that asked for the feed.
+    pub feeds: AtomicUsize,
+}
+
+impl Wire {
+    /// Cuts the question about one node (`GET /api/v1/nodes/<id>`), or stops
+    /// cutting.
+    pub fn refuse_node(&self, node: Option<Uuid>) {
+        *self.refuse.lock().unwrap() = node.map(|id| format!("GET /api/v1/nodes/{id} "));
+    }
+
+    /// Cuts the listing of one folder, or stops cutting.
+    pub fn refuse_listing(&self, folder: Option<Uuid>) {
+        *self.refuse.lock().unwrap() = folder.map(|id| format!("GET /api/v1/nodes/{id}/tree"));
+    }
+
+    fn refuses(&self, request: &[u8]) -> bool {
+        let refuse = self.refuse.lock().unwrap();
+        refuse
+            .as_deref()
+            .is_some_and(|r| holds(request, r.as_bytes()))
+    }
+
+    /// The feed's whole messages among `pending`, written on: a `changes` one
+    /// waits for its permit while the feed is held.
+    fn feed(&self, pending: &mut Vec<u8>, to: &mut TcpStream) -> std::io::Result<()> {
+        while let Some(end) = pending.windows(2).position(|w| w == b"\n\n") {
+            let message: Vec<u8> = pending.drain(..end + 2).collect();
+            if holds(&message, b"event: changes") {
+                if self.hold_feed.load(Ordering::SeqCst) {
+                    self.arrived.fetch_add(1, Ordering::SeqCst);
+                }
+                while self.hold_feed.load(Ordering::SeqCst)
+                    && self
+                        .permits
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |p| p.checked_sub(1))
+                        .is_err()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            to.write_all(&message)?;
+        }
+        Ok(())
+    }
+}
+
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|w| w == part)
 }
 
 impl Default for Wire {
@@ -313,6 +375,13 @@ impl Default for Wire {
         Self {
             cut: AtomicBool::new(false),
             budget: AtomicUsize::new(usize::MAX),
+            hold_feed: AtomicBool::new(false),
+            permits: AtomicUsize::new(0),
+            arrived: AtomicUsize::new(0),
+            refuse: Mutex::new(None),
+            refused: AtomicUsize::new(0),
+            halve: AtomicBool::new(false),
+            feeds: AtomicUsize::new(0),
         }
     }
 }
@@ -325,19 +394,63 @@ fn proxy(listen: u16, upstream: u16, wire: Arc<Wire>) {
             let Ok(server) = TcpStream::connect(("127.0.0.1", upstream)) else {
                 continue;
             };
+            // Set once the connection asks for the feed.
+            let feed = Arc::new(AtomicBool::new(false));
+            // Set once the connection's next answer is to be cut.
+            let halved = Arc::new(AtomicBool::new(false));
             let pumps = [
                 (client.try_clone().unwrap(), server.try_clone().unwrap()),
                 (server, client),
             ];
-            for (mut from, mut to) in pumps {
+            for (up, (mut from, mut to)) in [true, false].into_iter().zip(pumps) {
                 let wire = wire.clone();
+                let feed = feed.clone();
+                let halved = halved.clone();
                 std::thread::spawn(move || {
                     let mut buffer = [0u8; 16 * 1024];
                     let mut carried = 0;
+                    let mut pending = Vec::new();
+                    // The answer being cut is past its headers.
+                    let mut in_body = false;
                     while let Ok(n) = from.read(&mut buffer) {
                         carried += n;
                         if n == 0 || (wire.cut.load(Ordering::SeqCst) && carried > CUT_AFTER) {
                             break;
+                        }
+                        if up && wire.refuses(&buffer[..n]) {
+                            wire.refused.fetch_add(1, Ordering::SeqCst);
+                            if !wire.halve.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            halved.store(true, Ordering::SeqCst);
+                        }
+                        // The headers go whole (a request cut there is asked
+                        // again anyway): the cut falls in the body.
+                        if !up && halved.load(Ordering::SeqCst) {
+                            let body = if in_body {
+                                0
+                            } else {
+                                let end = buffer[..n].windows(4).position(|w| w == b"\r\n\r\n");
+                                in_body = end.is_some();
+                                end.map_or(n, |end| end + 4)
+                            };
+                            if body < n {
+                                let _ = to.write_all(&buffer[..body.max(n.saturating_sub(10))]);
+                                break;
+                            }
+                        }
+                        if up
+                            && holds(&buffer[..n], b"/api/v1/events")
+                            && !feed.swap(true, Ordering::SeqCst)
+                        {
+                            wire.feeds.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if !up && feed.load(Ordering::SeqCst) {
+                            pending.extend_from_slice(&buffer[..n]);
+                            if wire.feed(&mut pending, &mut to).is_err() {
+                                break;
+                            }
+                            continue;
                         }
                         while wire
                             .budget
@@ -480,6 +593,96 @@ async fn world_on(server: Server) -> World {
     }
 }
 
+/// The feed held (theca/computer#194): what an engine did is told to it late,
+/// one message at a time.
+impl World {
+    /// A device (or a drive) whose engine waits no minute once the feed has
+    /// shown what it changed, up to date, its feed then held.
+    pub async fn device_with_a_held_feed(&self, wire: &Wire, drive: bool) -> Device {
+        self.upload(&self.library, "keep.txt", b"k").await;
+        let mut a = if drive {
+            self.drive("a").await
+        } else {
+            self.device("a").await
+        };
+        a.arrives("keep.txt").await;
+        a.stop().await;
+        a.recent = Some(Duration::ZERO);
+        a.restart();
+        self.upload(&self.library, "kept too.txt", b"k").await;
+        a.arrives("kept too.txt").await;
+        wire.hold_feed.store(true, Ordering::SeqCst);
+        a
+    }
+
+    /// The oldest message the feed holds let through to `a`'s engine, which
+    /// records its position; then a round proved run after it: of two files
+    /// written there, the second goes up in a round started once the first's
+    /// ended.
+    pub async fn let_one_through(&self, wire: &Wire, a: &Device) {
+        let position = |p: Pair| (p.position, p.position_event);
+        let before = position(a.pair());
+        wire.permits.fetch_add(1, Ordering::SeqCst);
+        eventually("the message recorded", || async {
+            position(a.pair()) != before
+        })
+        .await;
+        for proof in ["proof 1.txt", "proof 2.txt"] {
+            a.write_to(proof, "p").await;
+            eventually(proof, || async {
+                self.remote(&self.library).await.contains_key(proof)
+            })
+            .await;
+        }
+    }
+}
+
+impl Wire {
+    /// Waits for the feed's first held message: built by the server before
+    /// whatever is done next.
+    pub async fn message_held(&self) {
+        eventually("a message held", || async {
+            self.arrived.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
+}
+
+impl Device {
+    /// Waits for `name` in its folder, a drive's included.
+    pub async fn arrives(&self, name: &str) {
+        eventually(name, || async { self.has(name).await }).await;
+    }
+
+    pub async fn has(&self, name: &str) -> bool {
+        let path = self.path(name);
+        in_drive("looked for", move || path.exists()).await
+    }
+
+    /// The content of `name`, none when it isn't there.
+    pub async fn read(&self, name: &str) -> Option<String> {
+        let path = self.path(name);
+        in_drive("read", move || std::fs::read_to_string(path).ok()).await
+    }
+
+    /// `write`, as a drive takes it too.
+    pub async fn write_to(&self, name: &str, content: &str) {
+        let (path, content) = (self.path(name), content.to_owned());
+        in_drive("written", move || std::fs::write(path, content).unwrap()).await;
+    }
+
+    /// Waits for its state to hold `name`, as this version's upload left it.
+    pub async fn records(&self, name: &str) {
+        eventually(name, || async {
+            let entries = self.state().entries(self.pair().id).unwrap();
+            entries
+                .iter()
+                .any(|e| e.name == name && e.version.is_some())
+        })
+        .await;
+    }
+}
+
 /// A sync client: its state, its folder, its engine running.
 pub struct Device {
     /// Its app password, as the account's list shows it (none when the test
@@ -494,6 +697,10 @@ pub struct Device {
     /// nothing there changed (seconds, for a child engine): the engine's own
     /// minute when none. Set before the next `restart`.
     pub recheck: Option<Duration>,
+    /// How long its engine checks what it changed, beside the feed showing it
+    /// (seconds, for a child engine): the engine's own minute when none. Set
+    /// before the next `restart`.
+    pub recent: Option<Duration>,
     /// Its name, on its engine's log lines (every device's pair is 1).
     name: String,
     runs: Runs,
@@ -908,6 +1115,7 @@ impl World {
             account,
             handle: Handle::default(),
             recheck: None,
+            recent: None,
             name: name.into(),
             runs,
             stop,
@@ -1192,6 +1400,10 @@ impl Device {
                     self.recheck
                         .map(|every| ("THECA_RECHECK", every.as_secs().to_string())),
                 )
+                .envs(
+                    self.recent
+                        .map(|for_| ("THECA_RECENT", for_.as_secs().to_string())),
+                )
                 .stdout(out)
                 .stderr(err);
         })
@@ -1206,6 +1418,9 @@ impl Device {
         let mut handle = self.handle.clone();
         if let Some(every) = self.recheck {
             handle.recheck = every;
+        }
+        if let Some(recent) = self.recent {
+            handle.recent = recent;
         }
         // The engine's target: `RUST_LOG=theca=debug` shows it.
         let span = tracing::info_span!(target: "theca", "device", name = self.name);
