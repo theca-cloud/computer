@@ -97,16 +97,17 @@ struct Cli {
     command: Option<Command>,
 }
 
-/// The engine's handle: its re-check delay is `THECA_RECHECK` (seconds, hidden:
-/// the tests' child engines, which no field reaches) when it is set.
+/// The engine's handle: its re-check delay is `THECA_RECHECK`, and how long it
+/// checks its own changes `THECA_RECENT` (seconds, hidden: the tests' child
+/// engines, which no field reaches), when they are set.
 fn engine_handle() -> Handle {
     let mut handle = Handle::default();
-    if let Some(secs) = std::env::var("THECA_RECHECK")
-        .ok()
-        .and_then(|secs| secs.parse().ok())
-    {
-        handle.recheck = std::time::Duration::from_secs(secs);
-    }
+    let seconds = |name| {
+        let secs = std::env::var(name).ok()?.parse().ok()?;
+        Some(std::time::Duration::from_secs(secs))
+    };
+    handle.recheck = seconds("THECA_RECHECK").unwrap_or(handle.recheck);
+    handle.recent = seconds("THECA_RECENT").unwrap_or(handle.recent);
     handle
 }
 

@@ -908,7 +908,11 @@ impl<'a> Executor<'a> {
                 if let Some(progress) = self.progress {
                     progress.file_done();
                 }
-                self.outcome.touched.push(committed.file);
+                // Not an unchanged one: the server may write no event for it,
+                // so the feed would never show it (theca/computer#194).
+                if !committed.unchanged {
+                    self.outcome.touched.push(committed.file);
+                }
                 // Unchanged: the content was already a version's. When that's
                 // a base no longer current (a stale copy only touched), the
                 // pending remote state stays, and the next round downloads it.
