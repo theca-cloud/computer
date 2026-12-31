@@ -197,11 +197,10 @@ them after a release. By hand: `gh workflow run release.yml --ref <branch>`; `ci
 <arch>` runs on a machine of that OS with the package in `dist/` (it installs the app and revokes
 its app password on exit).
 
-**The channels** `release.yml` doesn't host: on every run `cask-check`, `aur-check` and
-`winget-check` build the file and check it (`ci/cask.sh`, `ci/aur.sh`, `ci/winget.sh`: a cask
-installed by `brew` on a Mac runner, `theca-bin` by `makepkg` in Arch's container, winget's
-manifests against Microsoft's schemas), and on a tag, once the release exists, `tap`, `winget`
-and `store` publish, each its own job, run again alone when it fails. `theca-bin` isn't
+**The channels** `release.yml` doesn't host: on every run `cask-check` and `aur-check` build the
+file and check it (`ci/cask.sh`, `ci/aur.sh`: a cask installed by `brew` on a Mac runner,
+`theca-bin` by `makepkg` in Arch's container), and on a tag, once the release exists, `tap`,
+`winget` and `store` publish, each its own job, run again alone when it fails. `theca-bin` isn't
 published: the AUR paused new registrations (theca/computer#69), its check keeps the PKGBUILD
 working meanwhile. Their secrets
 are in the **`channels`** environment (version tags only, like `signing`), never the signing
@@ -214,8 +213,11 @@ developer's machine, `gh secret set <NAME> --env channels -R theca-cloud/compute
   machine account (`theca-winget`) that owns a fork of `microsoft/winget-pkgs` and nothing
   else, no right on `theca-cloud`: the developer's own token would reach every repository they
   can write to. It expires (made 2026-11-18, valid until **2027-11-18**): replaced before.
-  komac (pinned) opens the pull request; it needs a version already in winget-pkgs, so a
-  package's first one is submitted by hand with the run's `winget-manifests` artifact.
+  komac (pinned) opens the pull request; it makes each version's manifests from the previous
+  one's, so the job fails while the package isn't in winget-pkgs (its first version,
+  microsoft/winget-pkgs#485331, was submitted by hand): run it again once it is. komac says
+  "does not exist" for any failure to read the package, an expired token or a GitHub error
+  included.
 - `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_CLIENT_SECRET`, `STORE_SELLER_ID`,
   `STORE_PRODUCT_ID`: the Azure AD application of the developer's Partner Center account
   (Account settings, Manage users, Azure AD applications, role Manager) and the product's ID.
