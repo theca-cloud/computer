@@ -3,10 +3,13 @@
 //! folder of it for each drive, its files placeholders (NTFS files without
 //! their content until opened, `0x400000` in their attributes; kept: pinned,
 //! `0x80000`). Rounds scan the drive's folder itself. Windows asks for a
-//! placeholder's data when it is opened: the callback returns at once, and
-//! the account's fetches serve it as it arrives, in the 4 KiB-aligned runs
-//! Windows takes. One connection serves every drive, each callback routed by
-//! the first component of its path to the drive.
+//! placeholder's data when a part is read: the callback returns at once, and
+//! the account's fetches serve it as it arrives, that part first, in the
+//! 4 KiB-aligned runs Windows takes. Windows never asks for the rest, and a
+//! program's request dies when it closes the file: so the drive asks for the
+//! whole file itself (`hydrate`), and one download per file feeds every
+//! request. One connection serves every drive, each callback routed by the
+//! first component of its path to the drive.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -27,10 +30,11 @@ use cloud_filter::root::{
     SyncRootIdBuilder, SyncRootInfo,
 };
 use cloud_filter::utility::WriteAt;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::busy::Busy;
-use super::fetch::Fetcher;
+use super::fetch::{Fetcher, Wish};
 use super::runs::Runs;
 use super::{lock, lock_read, lock_write};
 use crate::local;
@@ -81,14 +85,23 @@ fn id(unique: Uuid) -> io::Result<SyncRootId> {
 }
 
 /// The drives folder registered as the sync root (NTFS only: Windows refuses
-/// another file system), "Theca" in Explorer's navigation pane; left if it
-/// is.
+/// another file system), "Theca" in Explorer's navigation pane. Registered
+/// again if it is: what an older version registered takes what this one
+/// says, its placeholders too. Never unregistered for it, which would delete
+/// them.
 pub fn register(state: &State, drives: &Path) -> io::Result<()> {
+    register_with(state, drives, HydrationType::Progressive)
+}
+
+/// `register`, with the hydration type: the tests register as an older version
+/// did (`Full`).
+#[doc(hidden)]
+pub fn register_with(state: &State, drives: &Path, hydration: HydrationType) -> io::Result<()> {
     let info = SyncRootInfo::default()
         .with_display_name("Theca")
         .with_icon("%SystemRoot%\\system32\\imageres.dll,-1043")
         .with_version(env!("CARGO_PKG_VERSION"))
-        .with_hydration_type(HydrationType::Full)
+        .with_hydration_type(hydration)
         .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
         .with_population_type(PopulationType::AlwaysFull)
         .with_allow_pinning(true)
@@ -96,9 +109,6 @@ pub fn register(state: &State, drives: &Path) -> io::Result<()> {
         .map_err(failed)?;
     let _one = registry();
     let id = id(state.drives_id().map_err(failed)?)?;
-    if id.is_registered().map_err(failed)? {
-        return Ok(());
-    }
     id.register(info).map_err(failed)
 }
 
@@ -450,10 +460,19 @@ impl Drives {
         }
         let mut connection = lock(&self.connection);
         if connection.is_none() {
+            // Only one still registered: one lost stays lost, which the root
+            // check says (its placeholders would read as deleted).
+            if let Some(state) = self.registry.state.get().and_then(|p| State::open(p).ok())
+                && registered(&state)
+                && let Err(e) = register(&state, drives)
+            {
+                tracing::warn!("the drives' sync root not registered again: {e}");
+            }
             let root = long(drives);
             let filter = Filter {
                 registry: self.registry.clone(),
                 root: root.clone(),
+                transfers: Arc::default(),
             };
             *connection = Some(Session::new().connect(&root, filter).map_err(failed)?);
         }
@@ -481,7 +500,11 @@ pub struct Filter {
     registry: Arc<Registry>,
     /// The drives folder, as Windows names it in its callbacks (`long`).
     root: PathBuf,
+    /// The downloads running, by pair and node.
+    transfers: Arc<Mutex<Transfers>>,
 }
+
+type Transfers = HashMap<(i64, Uuid), (Arc<Transfer>, mpsc::UnboundedSender<Wish>)>;
 
 impl Filter {
     /// Whether the state has a drive whose folder is this one (`rel`, below
@@ -539,7 +562,7 @@ impl SyncFilter for Filter {
         &self,
         request: Request,
         ticket: ticket::FetchData,
-        _info: info::FetchData,
+        info: info::FetchData,
     ) -> CResult<()> {
         let (Some((drive, rel)), Ok(node)) = (
             self.drive(&request.path()),
@@ -551,14 +574,54 @@ impl SyncFilter for Filter {
         let Some(fetcher) = lock(&drive.fetcher).clone() else {
             return Err(CloudErrorKind::Unsuccessful);
         };
-        let size = request.file_size();
+        // Our own `hydrate` asks for all that is missing: wanted first, every
+        // chunk of it would go before the part a program waits for.
+        let first = (!info.explicit_hydration()).then(|| info.required_file_range());
+        let key = (drive.pair.id, node);
+        let mut transfers = lock(&self.transfers);
+        // One running for this file takes the request, its part wanted now.
+        let ticket = match transfers.get(&key) {
+            Some((transfer, wishes)) => match transfer.join(ticket) {
+                Ok(()) => {
+                    if let Some(part) = first {
+                        let _ = wishes.send(Wish::Want(part));
+                    }
+                    return Ok(());
+                }
+                // Over just now: another.
+                Err(ticket) => ticket,
+            },
+            None => ticket,
+        };
+        let transfer = Arc::new(Transfer::new(ticket, request.file_size()));
+        let (wishes, hears) = mpsc::unbounded_channel();
+        transfers.insert(key, (transfer.clone(), wishes));
+        drop(transfers);
         let (pair, busy) = (drive.pair.clone(), drive.busy.clone());
+        // A program's request: the whole file asked for, which outlives it
+        // (from our own `hydrate`, this already is that).
+        if !info.explicit_hydration() {
+            let path = request.path();
+            std::thread::spawn(move || {
+                if let Err(e) = hydrate(&path) {
+                    tracing::debug!(path = %path.display(), "not hydrated: {e}");
+                }
+            });
+        }
         // Served from a thread of its own: the callback returns at once.
+        let running = self.transfers.clone();
         std::thread::spawn(move || {
             let _taken = busy.take(&rel);
-            let sink = Transfer::new(ticket, size);
-            if let Err(why) = fetcher.fetch_node(&pair, node, &rel, Box::new(sink)) {
+            let sink = Box::new(Feed(transfer.clone()));
+            if let Err(why) = fetcher.fetch_node(&pair, node, &rel, sink, hears, first) {
                 tracing::warn!(pair = pair.id, path = %rel.display(), "not fetched: {why}");
+            }
+            let mut running = lock(&running);
+            if running
+                .get(&key)
+                .is_some_and(|(t, _)| Arc::ptr_eq(t, &transfer))
+            {
+                running.remove(&key);
             }
         });
         Ok(())
@@ -619,59 +682,100 @@ impl SyncFilter for Filter {
     }
 }
 
-/// A download handed to Windows as it arrives (`Runs`: in order, in
-/// 4 KiB-aligned runs but the file's end). Dropped unfinished (a fetch that
-/// failed before its download, or never ran), it fails Windows' request:
-/// otherwise the opening program waits Windows' 60 s.
-pub struct Transfer {
-    ticket: ticket::FetchData,
+/// One file's download, and the requests Windows has for it. A request
+/// answers what it asked and anything else of the file, so each run goes
+/// through whichever still takes it.
+struct Transfer {
     size: u64,
-    runs: Mutex<Runs>,
-    finished: std::sync::atomic::AtomicBool,
+    held: Mutex<Held>,
 }
 
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        if !self.finished.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = self.ticket.fail(CloudErrorKind::Unsuccessful);
+struct Held {
+    tickets: Vec<ticket::FetchData>,
+    runs: Runs,
+    over: bool,
+}
+
+/// `data` through the newest request that takes it.
+fn send(tickets: &[ticket::FetchData], data: &[u8], offset: u64) -> bool {
+    tickets
+        .iter()
+        .rev()
+        .any(|t| t.write_at(data, offset).is_ok())
+}
+
+impl Held {
+    fn progress(&self, size: u64) {
+        for ticket in &self.tickets {
+            let _ = ticket.report_progress(size, self.runs.handed());
+        }
+    }
+
+    /// Every request failed, unless the download already ended: the opening
+    /// program otherwise waits Windows' 60 s.
+    fn fail(&mut self) {
+        if !std::mem::replace(&mut self.over, true) {
+            for ticket in &self.tickets {
+                let _ = ticket.fail(CloudErrorKind::Unsuccessful);
+            }
         }
     }
 }
 
 impl Transfer {
-    pub fn new(ticket: ticket::FetchData, size: u64) -> Self {
+    fn new(ticket: ticket::FetchData, size: u64) -> Self {
         Self {
-            ticket,
             size,
-            runs: Mutex::new(Runs::default()),
-            finished: std::sync::atomic::AtomicBool::new(false),
+            held: Mutex::new(Held {
+                tickets: vec![ticket],
+                runs: Runs::new(size),
+                over: false,
+            }),
         }
     }
 
-    fn send(&self, data: &[u8], offset: u64) -> io::Result<()> {
-        self.ticket.write_at(data, offset).map_err(failed)?;
-        let _ = self
-            .ticket
-            .report_progress(self.size, offset + data.len() as u64);
+    /// Another request for this file, handed back if the download is over.
+    fn join(&self, ticket: ticket::FetchData) -> Result<(), ticket::FetchData> {
+        let mut held = lock(&self.held);
+        if held.over {
+            return Err(ticket);
+        }
+        held.tickets.push(ticket);
+        let Held { tickets, runs, .. } = &mut *held;
+        runs.offer(RUN, |d, o| send(tickets, d, o));
         Ok(())
     }
 }
 
-impl theca_client::Sink for Transfer {
+/// The download's sink. Dropped unfinished (a fetch that failed before its
+/// download, or never ran), it fails Windows' requests.
+struct Feed(Arc<Transfer>);
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        lock(&self.0.held).fail();
+    }
+}
+
+impl theca_client::Sink for Feed {
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let mut runs = self.runs.lock().map_err(|_| io::Error::other("poisoned"))?;
-        runs.arrived(offset, data, RUN, |d, o| self.send(d, o))
+        let mut held = lock(&self.0.held);
+        let Held { tickets, runs, .. } = &mut *held;
+        runs.arrived(offset, data, RUN, |d, o| send(tickets, d, o))?;
+        held.progress(self.0.size);
+        Ok(())
     }
 
     fn finish(&self) -> io::Result<()> {
-        let mut runs = self.runs.lock().map_err(|_| io::Error::other("poisoned"))?;
-        runs.finished(RUN, |d, o| self.send(d, o))?;
-        self.finished
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut held = lock(&self.0.held);
+        let Held { tickets, runs, .. } = &mut *held;
+        runs.finished(RUN, |d, o| send(tickets, d, o))?;
+        held.progress(self.0.size);
+        held.over = true;
         Ok(())
     }
 
     fn abort(&self) {
-        let _ = self.ticket.fail(CloudErrorKind::Unsuccessful);
+        lock(&self.0.held).fail();
     }
 }

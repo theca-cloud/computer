@@ -321,6 +321,11 @@ pub struct Wire {
     pub halve: AtomicBool,
     /// Connections that asked for the feed.
     pub feeds: AtomicUsize,
+    /// A request holding one of these waits until it is taken off the list
+    /// (a chunk kept from a download).
+    pub held: Mutex<Vec<String>>,
+    /// Requests waiting so, now.
+    pub waiting: AtomicUsize,
 }
 
 impl Wire {
@@ -340,6 +345,11 @@ impl Wire {
         refuse
             .as_deref()
             .is_some_and(|r| holds(request, r.as_bytes()))
+    }
+
+    fn holding(&self, request: &[u8]) -> bool {
+        let held = self.held.lock().unwrap();
+        held.iter().any(|h| holds(request, h.as_bytes()))
     }
 
     /// The feed's whole messages among `pending`, written on: a `changes` one
@@ -382,6 +392,8 @@ impl Default for Wire {
             refused: AtomicUsize::new(0),
             halve: AtomicBool::new(false),
             feeds: AtomicUsize::new(0),
+            held: Mutex::default(),
+            waiting: AtomicUsize::new(0),
         }
     }
 }
@@ -438,6 +450,13 @@ fn proxy(listen: u16, upstream: u16, wire: Arc<Wire>) {
                                 let _ = to.write_all(&buffer[..body.max(n.saturating_sub(10))]);
                                 break;
                             }
+                        }
+                        if up && wire.holding(&buffer[..n]) {
+                            wire.waiting.fetch_add(1, Ordering::SeqCst);
+                            while wire.holding(&buffer[..n]) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            wire.waiting.fetch_sub(1, Ordering::SeqCst);
                         }
                         if up
                             && holds(&buffer[..n], b"/api/v1/events")
@@ -697,6 +716,9 @@ pub struct Device {
     /// nothing there changed (seconds, for a child engine): the engine's own
     /// minute when none. Set before the next `restart`.
     pub recheck: Option<Duration>,
+    /// How long its drive's downloads may land nothing: the engine's own
+    /// minute when none. Set before the next `restart`.
+    pub stall: Option<Duration>,
     /// How long its engine checks what it changed, beside the feed showing it
     /// (seconds, for a child engine): the engine's own minute when none. Set
     /// before the next `restart`.
@@ -1115,6 +1137,7 @@ impl World {
             account,
             handle: Handle::default(),
             recheck: None,
+            stall: None,
             recent: None,
             name: name.into(),
             runs,
@@ -1401,6 +1424,10 @@ impl Device {
                         .map(|every| ("THECA_RECHECK", every.as_secs().to_string())),
                 )
                 .envs(
+                    self.stall
+                        .map(|after| ("THECA_STALL", after.as_secs().to_string())),
+                )
+                .envs(
                     self.recent
                         .map(|for_| ("THECA_RECENT", for_.as_secs().to_string())),
                 )
@@ -1416,6 +1443,10 @@ impl Device {
         }
         let path = self.state_path.clone();
         let mut handle = self.handle.clone();
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(stall) = self.stall {
+            handle.stall = stall;
+        }
         if let Some(every) = self.recheck {
             handle.recheck = every;
         }

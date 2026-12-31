@@ -97,6 +97,10 @@ pub struct Handle {
     /// How long, at least, what this client changed is checked against the
     /// server (`RECENT`; the tests give theirs).
     pub recent: Duration,
+    /// How long a drive's downloads may land nothing before they give up
+    /// (`drive::fetch::STALL`; the tests give theirs).
+    #[cfg(any(target_os = "linux", windows))]
+    pub stall: Duration,
 }
 
 impl Handle {
@@ -118,6 +122,8 @@ impl Default for Handle {
             drives: Arc::default(),
             recheck: RECHECK,
             recent: RECENT,
+            #[cfg(any(target_os = "linux", windows))]
+            stall: drive::fetch::STALL,
         }
     }
 }
@@ -536,8 +542,13 @@ async fn follow(
     #[cfg(any(target_os = "linux", windows))]
     let fetcher = {
         let state = Arc::new(State::open(state_path)?);
-        let (fetcher, serve) =
-            drive::fetch::service(state, client.clone(), cancel.clone(), fetched.clone());
+        let (fetcher, serve) = drive::fetch::service(
+            state,
+            client.clone(),
+            cancel.clone(),
+            fetched.clone(),
+            handle.stall,
+        );
         // In the account's span: a fetch's lines say which account.
         cancelling.spawn(serve.in_current_span());
         fetcher

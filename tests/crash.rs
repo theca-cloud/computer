@@ -436,3 +436,54 @@ async fn a_drive_removal_killed_midway_is_finished() {
         d.stop().await;
     }
 }
+
+/// A drive killed while a file downloads into its placeholder: it is still a
+/// placeholder, not an edit, and is fetched whole at its next read.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_killed_while_a_file_lands() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    let content = noise(12 * 1024 * 1024);
+    std::fs::write(s.path("big.bin"), &content).unwrap();
+    settle(&s.path("big.bin"));
+    w.converge(&[&s]).await;
+    let mut d = w.drive("drive").await;
+    let (file, backing) = (d.folder.join("big.bin"), d.backing().join("big.bin"));
+    eventually("a placeholder", || async {
+        theca::drive::is_placeholder(&backing)
+    })
+    .await;
+    d.stop().await;
+    // Read as soon as the doomed drive is mounted: the read ends with it.
+    let read = {
+        let (file, folder) = (file.clone(), d.folder.clone());
+        tokio::spawn(async move {
+            eventually("mounted", || async {
+                theca::drive::fuse::mounted(folder.parent().unwrap())
+            })
+            .await;
+            in_drive("read", move || std::fs::read(file).is_ok()).await
+        })
+    };
+    crash(&d.state_path, "landing", &["run"]).await;
+    read.await.unwrap();
+    assert!(theca::drive::is_placeholder(&backing), "marked still");
+    d.restart();
+    // Not only listed as mounted: the dead drive's mount is too, until the new
+    // engine clears it.
+    d.arrives("big.bin").await;
+    let read = in_drive("read again", move || std::fs::read(file).unwrap()).await;
+    assert!(read == content, "fetched whole");
+    let entry = d
+        .state()
+        .entries(d.pair().id)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "big.bin")
+        .unwrap();
+    assert_eq!(w.admin.versions(entry.node).await.unwrap().len(), 1);
+}

@@ -34,6 +34,8 @@ pub mod fetch;
 #[cfg(target_os = "linux")]
 pub mod fuse;
 #[cfg(target_os = "linux")]
+mod landing;
+#[cfg(target_os = "linux")]
 pub mod placeholder;
 pub mod preread;
 pub mod provider;

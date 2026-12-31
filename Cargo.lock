@@ -6267,8 +6267,8 @@ dependencies = [
 
 [[package]]
 name = "theca-client"
-version = "1.9.1"
-source = "git+https://github.com/theca-cloud/core?tag=1.9.1#9cf875f4434ef87115361ba95972bf64dbb86805"
+version = "1.10.0"
+source = "git+https://github.com/theca-cloud/core?tag=1.10.0#0f85b27b501fbc54afe7c70be1d34b59472e19c9"
 dependencies = [
  "bytes",
  "chrono",
@@ -6292,8 +6292,8 @@ dependencies = [
 
 [[package]]
 name = "theca-common"
-version = "1.9.1"
-source = "git+https://github.com/theca-cloud/core?tag=1.9.1#9cf875f4434ef87115361ba95972bf64dbb86805"
+version = "1.10.0"
+source = "git+https://github.com/theca-cloud/core?tag=1.10.0#0f85b27b501fbc54afe7c70be1d34b59472e19c9"
 dependencies = [
  "bstr",
  "chrono",

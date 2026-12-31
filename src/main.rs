@@ -98,8 +98,9 @@ struct Cli {
 }
 
 /// The engine's handle: its re-check delay is `THECA_RECHECK`, and how long it
-/// checks its own changes `THECA_RECENT` (seconds, hidden: the tests' child
-/// engines, which no field reaches), when they are set.
+/// checks its own changes `THECA_RECENT`, a drive's downloads' `THECA_STALL`
+/// (seconds, hidden: the tests' child engines, which no field reaches), when
+/// they are set.
 fn engine_handle() -> Handle {
     let mut handle = Handle::default();
     let seconds = |name| {
@@ -108,6 +109,10 @@ fn engine_handle() -> Handle {
     };
     handle.recheck = seconds("THECA_RECHECK").unwrap_or(handle.recheck);
     handle.recent = seconds("THECA_RECENT").unwrap_or(handle.recent);
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        handle.stall = seconds("THECA_STALL").unwrap_or(handle.stall);
+    }
     handle
 }
 

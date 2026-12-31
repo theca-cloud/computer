@@ -2,15 +2,17 @@
 //! a folder of it for each drive, so a file manager lists one entry. A request
 //! is routed by its first path component to the drive (`Mux`), every operation
 //! forwarded to the drive's backing folder, where its rounds work. A
-//! placeholder opened is fetched first, on a thread of its own (the session
-//! goes on answering); what is open or fetched is busy for the rounds
-//! (`Busy`). Part files never show. The kernel keeps attributes and names a
+//! placeholder opens at once; its first read starts its download, and each
+//! read answers once the part it asks for has landed (`landing`), no thread
+//! waiting. What is open or downloading is busy for the rounds (`Busy`). Part
+//! files never show. The kernel keeps attributes and names a
 //! second only: rounds change the backing folder behind its back.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +30,7 @@ use rustix::fs::{OFlags, RenameFlags as Rename};
 
 use super::busy::Busy;
 use super::fetch::Fetcher;
+use super::landing::{Download, Downloads, WHOLE};
 use super::placeholder;
 use super::{lock, lock_read, lock_write};
 use crate::local::{self, PART_SUFFIX};
@@ -248,6 +251,7 @@ impl Drives {
             pair: pair.clone(),
             inodes: Mutex::new(Inodes::new(slot << SLOT_BITS)),
             handles: Mutex::new(HashMap::new()),
+            downloads: Downloads::default(),
             next_handle: AtomicU64::new(1),
             busy: Busy::default(),
             fetcher: Mutex::new(fetcher),
@@ -455,6 +459,7 @@ struct Shared {
     pair: Pair,
     inodes: Mutex<Inodes>,
     handles: Mutex<HashMap<u64, (PathBuf, Arc<File>)>>,
+    downloads: Downloads,
     next_handle: AtomicU64,
     busy: Busy,
     /// What fetches for it while it is served; none while it is paused or
@@ -535,7 +540,18 @@ impl Shared {
 
     fn attr(&self, rel: &Path) -> Result<FileAttr, Errno> {
         let m = fs::symlink_metadata(self.abs(rel)).map_err(errno)?;
-        Ok(self.attr_of(self.number(rel), &m))
+        let mut attr = self.attr_of(self.number(rel), &m);
+        if m.is_file()
+            && let Some(kept) = placeholder::shown(&self.abs(rel))
+            && kept.size == m.size()
+            // A download moves the mtime with each write, until it ends.
+            && (kept.mtime == local::mtime(&m) || lock(&self.downloads).contains_key(&m.ino()))
+        {
+            let at = |ns: i64| time(ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+            attr.ctime = at(kept.ctime);
+            attr.mtime = at(kept.mtime);
+        }
+        Ok(attr)
     }
 
     fn attr_of(&self, ino: u64, m: &Metadata) -> FileAttr {
@@ -558,10 +574,11 @@ impl Shared {
         }
     }
 
-    fn handle(&self, fh: FileHandle) -> Result<Arc<File>, Errno> {
+    /// An open file, and where it is now.
+    fn handle(&self, fh: FileHandle) -> Result<(PathBuf, Arc<File>), Errno> {
         Self::lock(&self.handles)
             .get(&fh.0)
-            .map(|(_, f)| f.clone())
+            .cloned()
             .ok_or(Errno::EBADF)
     }
 
@@ -572,47 +589,202 @@ impl Shared {
         fh
     }
 
-    /// A placeholder's content brought here, unless already (the caller
-    /// holds the file in `Busy`).
-    fn fetched(&self, rel: &Path) -> Result<(), Errno> {
-        if !placeholder::is(&self.abs(rel)) {
-            return Ok(());
+    /// The download of `file` (at `rel`), started if it is a placeholder with
+    /// none, its chunks covering `wanted` first. None: its content is here.
+    fn download(
+        &self,
+        rel: &Path,
+        file: &File,
+        wanted: Range<u64>,
+    ) -> Result<Option<Arc<Download>>, Errno> {
+        let mut listed = lock(&self.downloads);
+        // Looked at under the list's lock: a download ending meanwhile has
+        // taken the mark off before it takes itself out.
+        if !placeholder::is_marked(file) {
+            return Ok(None);
         }
-        let Some(fetcher) = lock(&self.fetcher).clone() else {
-            tracing::debug!(pair = self.pair.id, path = %rel.display(), "not fetched: the drive isn't syncing");
+        let meta = file.metadata().map_err(errno)?;
+        if let Some(download) = listed.get(&meta.ino()) {
+            return Ok(Some(download.clone()));
+        }
+        // Deleted: nothing to say which content it was.
+        if meta.nlink() == 0 {
             return Err(Errno::EIO);
-        };
-        fetcher.fetch(&self.pair, rel).map_err(|why| {
-            tracing::warn!(pair = self.pair.id, path = %rel.display(), "not fetched: {why}");
+        }
+        let fetcher = self.fetcher(rel)?;
+        let (download, hears) = Download::start(
+            &self.downloads,
+            &mut listed,
+            &self.busy,
+            rel.to_owned(),
+            meta.ino(),
+            meta.len(),
+        );
+        drop(listed);
+        fetcher.land(&self.pair, download.clone(), hears, wanted);
+        Ok(Some(download))
+    }
+
+    fn fetcher(&self, rel: &Path) -> Result<Fetcher, Errno> {
+        lock(&self.fetcher).clone().ok_or_else(|| {
+            tracing::debug!(pair = self.pair.id, path = %rel.display(), "not fetched: the drive isn't syncing");
             Errno::EIO
         })
     }
 
-    fn open(&self, rel: &Path, flags: OpenFlags) -> Result<u64, Errno> {
-        let writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        let truncating = writing && flags.0 & OFlags::TRUNC.bits() as i32 != 0;
-        let _taken = self.busy.take(rel);
-        let was_placeholder = placeholder::is(&self.abs(rel));
-        // Truncated: nothing to fetch.
-        if !truncating {
-            self.fetched(rel)?;
+    /// The download under way of the file at `rel`.
+    fn downloading(&self, rel: &Path) -> Option<Arc<Download>> {
+        let ino = fs::symlink_metadata(self.abs(rel)).ok()?.ino();
+        lock(&self.downloads).get(&ino).cloned()
+    }
+
+    /// The file at `rel` emptied by `change`: a download of it is cancelled,
+    /// and none starts meanwhile (the list is held: a read of a file still
+    /// marked would start one, and write it all back).
+    fn emptying<T>(
+        &self,
+        rel: &Path,
+        change: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let ino = fs::symlink_metadata(self.abs(rel)).map_err(errno)?.ino();
+        let (download, changed) = {
+            let listed = lock(&self.downloads);
+            let download = listed.get(&ino).cloned();
+            if let Some(d) = &download {
+                d.cancel();
+            }
+            (download, change())
+        };
+        if let Some(d) = download {
+            d.conclude(changed.as_ref().map(|_| ()).map_err(|e| *e));
         }
+        changed
+    }
+
+    /// The file at `rel` opened as `flags` say, its content as it is.
+    fn open_file(&self, rel: &Path, flags: OpenFlags, truncate: bool) -> Result<File, Errno> {
         let mut options = OpenOptions::new();
         match flags.acc_mode() {
             OpenAccMode::O_RDONLY => options.read(true),
             OpenAccMode::O_WRONLY => options.write(true),
             OpenAccMode::O_RDWR => options.read(true).write(true),
         };
-        options.truncate(truncating);
-        let file = options.open(self.abs(rel)).map_err(errno)?;
-        if truncating && was_placeholder {
-            placeholder::unmark(&file).map_err(errno)?;
-        }
+        options.truncate(truncate);
+        options.open(self.abs(rel)).map_err(errno)
+    }
+
+    fn opened(&self, rel: &Path, file: File) -> u64 {
         if let Some(fetcher) = lock(&self.fetcher).as_ref() {
             fetcher.used(&self.pair, rel);
         }
-        Ok(self.new_handle(rel, file))
+        self.new_handle(rel, file)
     }
+
+    /// An open answered: at once, but for a placeholder opened to be written,
+    /// which waits for its content.
+    fn open(self: Arc<Self>, rel: PathBuf, flags: OpenFlags, reply: ReplyOpen) {
+        let writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let truncating = writing && flags.0 & OFlags::TRUNC.bits() as i32 != 0;
+        let answer = |reply: ReplyOpen, opened: Result<u64, Errno>| match opened {
+            Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
+            Err(e) => reply.error(e),
+        };
+        let taken = self.busy.take(&rel);
+        let placeholder = placeholder::is(&self.abs(&rel));
+        if truncating {
+            // Truncated: nothing to fetch, and nothing more of it to write.
+            let opened = self
+                .emptying(&rel, || {
+                    let file = self.open_file(&rel, flags, true)?;
+                    if placeholder {
+                        placeholder::unmark(&file).map_err(errno)?;
+                    }
+                    Ok(file)
+                })
+                .map(|file| self.opened(&rel, file));
+            return answer(reply, opened);
+        }
+        if !placeholder {
+            let opened = self
+                .open_file(&rel, flags, false)
+                .map(|file| self.opened(&rel, file));
+            return answer(reply, opened);
+        }
+        if !writing {
+            // A drive that isn't syncing fails here, not at the first read.
+            let opened = self
+                .fetcher(&rel)
+                .and_then(|_| self.open_file(&rel, flags, false))
+                .map(|file| self.opened(&rel, file));
+            return answer(reply, opened);
+        }
+        let download = self
+            .open_file(&rel, flags, false)
+            .and_then(|file| self.download(&rel, &file, WHOLE));
+        drop(taken);
+        match download {
+            Err(e) => reply.error(e),
+            Ok(download) => {
+                let s = self.clone();
+                let then = move |result: Result<(), Errno>, rel: PathBuf| {
+                    let opened = result
+                        .and_then(|()| s.open_file(&rel, flags, false))
+                        .map(|file| s.opened(&rel, file));
+                    answer(reply, opened);
+                };
+                match download {
+                    // Landed between the two looks.
+                    None => then(Ok(()), rel),
+                    Some(d) => {
+                        let at = d.clone();
+                        d.when(WHOLE, move |result| then(result, at.path()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `setattr`'s changes made.
+    fn set(&self, rel: &Path, fh: Option<FileHandle>, changes: &Changes) -> Result<(), Errno> {
+        let abs = self.abs(rel);
+        placeholder::forget_shown(&abs);
+        if let Some(m) = changes.mode {
+            fs::set_permissions(&abs, fs::Permissions::from_mode(m & 0o7777)).map_err(errno)?;
+        }
+        if let Some(size) = changes.size {
+            let file = match fh.map(|h| self.handle(h)) {
+                Some(Ok((_, f))) => f,
+                _ => Arc::new(OpenOptions::new().write(true).open(&abs).map_err(errno)?),
+            };
+            file.set_len(size).map_err(errno)?;
+            placeholder::unmark(&file).map_err(errno)?;
+        }
+        if changes.atime.is_some() || changes.mtime.is_some() {
+            let at = |t: TimeOrNow| match t {
+                TimeOrNow::SpecificTime(t) => t,
+                TimeOrNow::Now => SystemTime::now(),
+            };
+            let mut times = FileTimes::new();
+            if let Some(a) = changes.atime {
+                times = times.set_accessed(at(a));
+            }
+            if let Some(m) = changes.mtime {
+                times = times.set_modified(at(m));
+            }
+            File::open(&abs)
+                .and_then(|f| f.set_times(times))
+                .map_err(errno)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a `setattr` asks for.
+struct Changes {
+    mode: Option<u32>,
+    size: Option<u64>,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
 }
 
 impl Filesystem for Drive {
@@ -657,47 +829,54 @@ impl Filesystem for Drive {
         reply: ReplyAttr,
     ) {
         self.0.note_caller(req, "setattr");
-        let s = &self.0;
-        let res = (|| -> Result<FileAttr, Errno> {
-            let rel = s.path(ino)?;
-            let abs = s.abs(&rel);
-            if let Some(m) = mode {
-                fs::set_permissions(&abs, fs::Permissions::from_mode(m & 0o7777)).map_err(errno)?;
-            }
-            if let Some(size) = size {
-                let _taken = s.busy.take(&rel);
-                // A placeholder's content is needed, unless none is kept.
-                if size > 0 {
-                    s.fetched(&rel)?;
-                }
-                let file = match fh.map(|h| s.handle(h)) {
-                    Some(Ok(f)) => f,
-                    _ => Arc::new(OpenOptions::new().write(true).open(&abs).map_err(errno)?),
-                };
-                file.set_len(size).map_err(errno)?;
-                placeholder::unmark(&file).map_err(errno)?;
-            }
-            if atime.is_some() || mtime.is_some() {
-                let at = |t: TimeOrNow| match t {
-                    TimeOrNow::SpecificTime(t) => t,
-                    TimeOrNow::Now => SystemTime::now(),
-                };
-                let mut times = FileTimes::new();
-                if let Some(a) = atime {
-                    times = times.set_accessed(at(a));
-                }
-                if let Some(m) = mtime {
-                    times = times.set_modified(at(m));
-                }
-                File::open(&abs)
-                    .and_then(|f| f.set_times(times))
-                    .map_err(errno)?;
-            }
-            s.attr(&rel)
-        })();
-        match res {
+        let s = self.0.clone();
+        let rel = match s.path(ino) {
+            Ok(r) => r,
+            Err(e) => return reply.error(e),
+        };
+        let changes = Changes {
+            mode,
+            size,
+            atime,
+            mtime,
+        };
+        let answer = |reply: ReplyAttr, set: Result<FileAttr, Errno>| match set {
             Ok(a) => reply.attr(&TTL, &a),
             Err(e) => reply.error(e),
+        };
+        let _taken = changes.size.map(|_| s.busy.take(&rel));
+        let download = match changes.size {
+            // Emptied: what was to come isn't wanted.
+            Some(0) => {
+                let set = s.emptying(&rel, || s.set(&rel, fh, &changes));
+                return answer(reply, set.and_then(|()| s.attr(&rel)));
+            }
+            // Resized: the content is needed first.
+            Some(_) => File::open(s.abs(&rel))
+                .map_err(errno)
+                .and_then(|file| s.download(&rel, &file, WHOLE)),
+            // Times set while it downloads would be overwritten as it ends.
+            None => Ok(s
+                .downloading(&rel)
+                .filter(|_| changes.atime.is_some() || changes.mtime.is_some())),
+        };
+        match download {
+            Err(e) => reply.error(e),
+            Ok(None) => {
+                let set = s.set(&rel, fh, &changes);
+                answer(reply, set.and_then(|()| s.attr(&rel)));
+            }
+            Ok(Some(d)) => {
+                let at = d.clone();
+                d.when(WHOLE, move |result| {
+                    let set = result.and_then(|()| {
+                        let rel = at.path();
+                        s.set(&rel, fh, &changes)?;
+                        s.attr(&rel)
+                    });
+                    answer(reply, set);
+                });
+            }
         }
     }
 
@@ -729,7 +908,12 @@ impl Filesystem for Drive {
         let s = &self.0;
         let res = s.child(parent, name).and_then(|rel| {
             let _taken = s.busy.take(&rel);
+            let download = s.downloading(&rel);
             fs::remove_file(s.abs(&rel)).map_err(errno)?;
+            if let Some(d) = download {
+                d.cancel();
+                d.conclude(Err(Errno::EIO));
+            }
             Shared::lock(&s.inodes).forget(&rel);
             Ok(())
         });
@@ -775,16 +959,39 @@ impl Filesystem for Drive {
                 return Err(Errno::EINVAL);
             }
             let taken = s.busy.take(&from);
+            // A file renamed over is deleted: its download goes.
+            let replaced = s.downloading(&to).filter(|_| from != to);
+            // A rename moves the ctime.
+            placeholder::forget_shown(&s.abs(&from));
             if flags.contains(Rename::NOREPLACE) {
                 local::rename_new(&s.abs(&from), &s.abs(&to)).map_err(errno)?;
             } else {
                 fs::rename(s.abs(&from), s.abs(&to)).map_err(errno)?;
             }
             Shared::lock(&s.inodes).moved(&from, &to);
+            if let Some(d) = replaced {
+                d.cancel();
+                d.conclude(Err(Errno::EIO));
+            }
             // Given back first: the opens follow the file, the hold stays
             // with the path it was taken for.
             drop(taken);
+            // The handles and downloads follow too, under the downloads' lock
+            // (a download ending gives back the path it has then).
+            let downloads = lock(&s.downloads);
             s.busy.moved(&from, &to);
+            for d in downloads.values() {
+                d.moved(&from, &to);
+            }
+            for (path, _) in Shared::lock(&s.handles).values_mut() {
+                if let Ok(rest) = path.strip_prefix(&from) {
+                    *path = if rest.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(rest)
+                    };
+                }
+            }
             Ok(())
         })();
         match res {
@@ -799,17 +1006,13 @@ impl Filesystem for Drive {
             Ok(r) => r,
             Err(e) => return reply.error(e),
         };
-        // A placeholder's fetch takes its time: answered from its own thread,
-        // the session goes on serving the others meanwhile.
         let s = self.0.clone();
-        let answer = move || match s.open(&rel, flags) {
-            Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
-            Err(e) => reply.error(e),
-        };
-        if placeholder::is(&self.0.abs(&self.0.path(ino).unwrap_or_default())) {
-            std::thread::spawn(answer);
+        // An action has it (a round downloading it): waited for on a thread of
+        // its own, so the session goes on answering.
+        if s.busy.is_taken(&rel) {
+            std::thread::spawn(move || s.open(rel, flags, reply));
         } else {
-            answer();
+            s.open(rel, flags, reply);
         }
     }
 
@@ -825,20 +1028,23 @@ impl Filesystem for Drive {
         reply: ReplyData,
     ) {
         self.0.note_caller(req, "read");
-        let file = match self.0.handle(fh) {
+        let (rel, file) = match self.0.handle(fh) {
             Ok(f) => f,
             Err(e) => return reply.error(e),
         };
-        let mut buf = vec![0u8; size as usize];
-        let mut n = 0;
-        while n < buf.len() {
-            match file.read_at(&mut buf[n..], offset + n as u64) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) => return reply.error(errno(e)),
+        let part = offset..offset.saturating_add(u64::from(size));
+        match self.0.download(&rel, &file, part.clone()) {
+            Err(e) => reply.error(e),
+            Ok(None) => read_into(&file, offset, size, reply),
+            Ok(Some(d)) => {
+                // Past the end, there is nothing to wait for.
+                let part = part.start.min(d.size)..part.end.min(d.size);
+                d.when(part, move |result| match result {
+                    Ok(()) => read_into(&file, offset, size, reply),
+                    Err(e) => reply.error(e),
+                });
             }
         }
-        reply.data(&buf[..n]);
     }
 
     fn write(
@@ -857,7 +1063,7 @@ impl Filesystem for Drive {
         let written = self
             .0
             .handle(fh)
-            .and_then(|f| f.write_all_at(data, offset).map_err(errno));
+            .and_then(|(_, f)| f.write_all_at(data, offset).map_err(errno));
         match written {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(e),
@@ -902,7 +1108,7 @@ impl Filesystem for Drive {
         reply: ReplyEmpty,
     ) {
         self.0.note_caller(req, "fsync");
-        let synced = self.0.handle(fh).and_then(|f| {
+        let synced = self.0.handle(fh).and_then(|(_, f)| {
             if datasync {
                 f.sync_data()
             } else {
@@ -1013,6 +1219,20 @@ impl Filesystem for Drive {
     }
 }
 
+/// `size` bytes of `file` from `offset` (fewer at its end) answered.
+fn read_into(file: &File, offset: u64, size: u32, reply: ReplyData) {
+    let mut buf = vec![0u8; size as usize];
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read_at(&mut buf[n..], offset + n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) => return reply.error(errno(e)),
+        }
+    }
+    reply.data(&buf[..n]);
+}
+
 /// The mount's file system: the top folder lists the drives, and anything
 /// below goes to the drive its inode number's slot names, which answers as
 /// the one drive's file system did (`Drive`, its numbers now its own range).
@@ -1077,6 +1297,9 @@ impl Filesystem for Mux {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // `open` sees O_TRUNC: a placeholder truncated is never fetched.
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        // Reads ahead waiting for a download count as background requests:
+        // with the default, a few of them would hold up every other file's.
+        let _ = config.set_max_background(1024);
         Ok(())
     }
 

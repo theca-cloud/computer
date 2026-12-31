@@ -65,7 +65,14 @@ impl Busy {
         }
     }
 
-    /// A file opened through the mount (after its fetch, if it needed one).
+    /// An action has `path`, or a folder above it: `take` would wait.
+    pub fn is_taken(&self, path: &Path) -> bool {
+        self.files()
+            .iter()
+            .any(|(p, u)| u.taken && path.starts_with(p))
+    }
+
+    /// A file opened through the mount, or downloading.
     pub fn opened(&self, path: &Path) {
         self.files().entry(path.to_owned()).or_default().opens += 1;
     }

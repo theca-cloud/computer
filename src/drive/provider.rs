@@ -856,7 +856,7 @@ impl Answer<'_> {
         let sink = IntoFile::new(into);
         let options = DownloadOptions::default();
         let (downloader, run) = Downloader::new(self.client, &options, self.cancel, |_| {});
-        let fetched = downloader.submit(e.node, e.version, &sink);
+        let fetched = downloader.submit(e.node, e.version, &sink, None);
         drop(downloader);
         let (_, result) = futures::join!(run, fetched);
         result.map_err(|err| from_client(&err))?;

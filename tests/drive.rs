@@ -12,11 +12,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::*;
-#[cfg(target_os = "linux")]
-use theca::drive::fetch;
 use theca::drive::is_placeholder;
+
+/// The `theca` a test's script runs (`pid` its shell).
 #[cfg(target_os = "linux")]
-use theca::state::Pair;
+fn command_of(pid: u32, named: &str) -> u32 {
+    let out = std::process::Command::new("pgrep")
+        .args(["-P", &pid.to_string(), "-x", named])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
@@ -509,6 +515,12 @@ async fn a_paused_drive_stays_listed() {
     d.stop().await;
 }
 
+/// The file's download over: a read answers as its chunks land, and the
+/// placeholder's mark goes a moment later.
+async fn downloaded(backing: &Path) {
+    eventually("downloaded", || async { !is_placeholder(backing) }).await;
+}
+
 /// Everything listed as placeholders; a file fetched when asked, recorded;
 /// changed on the server, evicted again; kept (its folder), downloaded; an
 /// edit in the drive uploaded.
@@ -534,25 +546,12 @@ async fn a_drive_shows_everything_and_fetches_what_is_opened() {
     .await;
 
     let state = Arc::new(d.state());
-    let client = theca::ops::client(&d.account).unwrap();
-    let (fetcher, serve) = fetch::service(
-        state.clone(),
-        client,
-        Default::default(),
-        Default::default(),
-    );
-    tokio::spawn(serve);
-    let pair = Pair {
-        path: backing.clone(),
-        ..d.pair()
-    };
-    let fetched = {
-        let (fetcher, pair) = (fetcher.clone(), pair.clone());
-        tokio::task::spawn_blocking(move || fetcher.fetch(&pair, Path::new("a.txt")))
-    };
-    fetched.await.unwrap().unwrap();
+    let opened = d.folder.join("a.txt");
+    in_drive("a.txt opened", move || std::fs::read_to_string(opened))
+        .await
+        .unwrap();
     assert_eq!(read(&a), "hello");
-    assert!(!is_placeholder(&a));
+    downloaded(&a).await;
 
     s.write("a.txt", "hello again");
     eventually("evicted for the server's change", || async {
@@ -697,7 +696,8 @@ async fn a_mounted_drive_is_the_library() {
             .unwrap(),
         "hello"
     );
-    assert!(!is_placeholder(&d.backing().join("a.txt")), "fetched");
+    let a_backing = d.backing().join("a.txt");
+    downloaded(&a_backing).await;
 
     let new = folder.join("d/new.txt");
     in_drive("d/new.txt written", move || {
@@ -1120,7 +1120,7 @@ async fn free_frees_now() {
             std::fs::read_to_string(path).unwrap()
         })
         .await;
-        assert!(!evicted(name));
+        downloaded(&backing.join(name)).await;
     }
     let state = d.state();
 
@@ -1188,7 +1188,7 @@ async fn free_leaves_the_eviction_to_an_engine_whose_mount_it_cant_see() {
         std::fs::read_to_string(path).unwrap()
     })
     .await;
-    assert!(!is_placeholder(&backing.join("a.txt")), "downloaded");
+    downloaded(&backing.join("a.txt")).await;
     d.stop().await;
     let (state, pair) = (d.state(), d.pair());
     // An engine on this state, with no mount here to be seen: its lock.
@@ -1441,6 +1441,7 @@ async fn a_remounted_drive_goes_on() {
             .unwrap(),
         "hello"
     );
+    downloaded(&d.backing().join("a.txt")).await;
     d.stop().await;
     on_another_disk(&d, true);
     d.restart();
@@ -1668,4 +1669,716 @@ async fn an_old_message_never_brings_a_deleted_file_back() {
     .await;
     w.let_one_through(&wire, &a).await;
     assert!(!a.has("x.txt").await, "the deleted file came back");
+}
+
+/// The requests for each chunk of `name`'s current content, in file order, as
+/// `Wire::held` matches them.
+async fn chunk_requests(w: &World, d: &Device, name: &str) -> Vec<String> {
+    let entry = d
+        .state()
+        .entries(d.pair().id)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == name)
+        .unwrap();
+    let asked = theca_common::api::DownloadFile {
+        file: entry.node,
+        version: None,
+    };
+    let manifest = w
+        .admin
+        .manifests(&[asked])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    manifest
+        .chunks
+        .iter()
+        .map(|c| {
+            let path = c.url.split_once("//").unwrap().1;
+            let path = path.split_once('/').unwrap().1;
+            // Its signature is the manifest's own: left out.
+            let (path, _) = path.split_once('?').expect("a signed URL");
+            format!("GET /{path}?")
+        })
+        .collect()
+}
+
+/// A drive holding `files` as placeholders, behind the proxy.
+async fn a_drive_of(files: &[(&str, &[u8])]) -> (World, std::sync::Arc<Wire>, Device, Device) {
+    let (w, wire) = world_cut().await;
+    let s = w.device("sync").await;
+    for (name, content) in files {
+        std::fs::write(s.path(name), content).unwrap();
+        settle(&s.path(name));
+    }
+    w.converge(&[&s]).await;
+    let d = w.drive("drive").await;
+    let backing = d.backing();
+    eventually("everything as placeholders", || async {
+        files.iter().all(|(name, content)| {
+            is_placeholder(&backing.join(name))
+                && std::fs::metadata(backing.join(name))
+                    .is_ok_and(|m| m.len() == content.len() as u64)
+                && d.state()
+                    .entries(d.pair().id)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.name == *name)
+        })
+    })
+    .await;
+    (w, wire, s, d)
+}
+
+/// `len` bytes of `path` from `offset`, read through the mount.
+fn part(path: std::path::PathBuf, offset: usize, len: usize) -> tokio::task::JoinHandle<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    tokio::spawn(in_drive("a part read", move || {
+        let mut buffer = vec![0; len];
+        let mut file = std::fs::File::open(path).unwrap();
+        file.seek(SeekFrom::Start(offset as u64)).unwrap();
+        let n = file.read(&mut buffer).unwrap();
+        buffer.truncate(n);
+        buffer
+    }))
+}
+
+const BIG: usize = 32 * 1024 * 1024;
+
+/// A read answers as soon as its chunks land, wherever it is in the file,
+/// the file still a placeholder; a read of a part not there waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_answers_as_its_chunks_land() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, _s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    assert!(chunks.len() > 2, "{} chunks", chunks.len());
+    *wire.held.lock().unwrap() = chunks[..chunks.len() - 1].to_vec();
+    let (file, backing) = (d.folder.join("big.bin"), d.backing().join("big.bin"));
+    let end = part(file.clone(), BIG - 4096, 4096).await.unwrap();
+    assert_eq!(end, content[BIG - 4096..]);
+    assert!(is_placeholder(&backing), "not all of it is there");
+    let start = part(file.clone(), 0, 4096);
+    eventually("the other chunks asked for", || async {
+        wire.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    assert!(!start.is_finished(), "answered before its chunk landed");
+    wire.held.lock().unwrap().clear();
+    assert_eq!(start.await.unwrap(), content[..4096]);
+    downloaded(&backing).await;
+    assert!(std::fs::read(&backing).unwrap() == content);
+}
+
+/// More chunks than the engine has in flight at once, with a few to spare.
+#[cfg(target_os = "linux")]
+const LONG: usize = 48 * 1024 * 1024;
+
+/// A seek during a download: the part read next is the next chunk asked for.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_read_goes_before_the_rest() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(LONG);
+    let (w, wire, _s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    let last = chunks.len() - 1;
+    assert!(last > 17, "{} chunks", chunks.len());
+    *wire.held.lock().unwrap() = chunks[..last].to_vec();
+    // One open, as a player seeking: a second one would wait for the pages
+    // of the first read.
+    let path = d.folder.join("big.bin");
+    let file = in_drive("opened", move || std::fs::File::open(path).unwrap()).await;
+    let file = std::sync::Arc::new(file);
+    let read = |offset: usize| {
+        let file = file.clone();
+        tokio::spawn(in_drive("a part read", move || {
+            let mut buffer = vec![0; 4096];
+            std::os::unix::fs::FileExt::read_exact_at(&*file, &mut buffer, offset as u64).unwrap();
+            buffer
+        }))
+    };
+    let start = read(0);
+    eventually("the engine at its bound", || async {
+        wire.waiting.load(std::sync::atomic::Ordering::SeqCst) >= 16
+    })
+    .await;
+    let end = read(LONG - 4096);
+    eventually("the end wanted", || async {
+        d.said().contains(&format!("..{LONG}"))
+    })
+    .await;
+    // One place freed: it goes to the end, not to the next in file order.
+    wire.held.lock().unwrap().retain(|c| *c != chunks[1]);
+    assert_eq!(end.await.unwrap(), content[LONG - 4096..]);
+    assert!(!start.is_finished());
+    wire.held.lock().unwrap().clear();
+    assert_eq!(start.await.unwrap(), content[..4096]);
+}
+
+/// A file deleted, or renamed over, while it downloads: nothing more of it is
+/// asked for.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_or_replaced_file_asks_for_no_more() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !fuse() {
+        return;
+    }
+    let content = noise(LONG);
+    let other = noise(LONG + 1024);
+    let (w, wire, _s, d) = a_drive_of(&[
+        ("deleted.bin", &content),
+        ("replaced.bin", &other),
+        ("new.txt", b"new"),
+        ("next.txt", b"next"),
+        ("last.txt", b"last"),
+    ])
+    .await;
+    for (name, after) in [("deleted.bin", "next.txt"), ("replaced.bin", "last.txt")] {
+        let chunks = chunk_requests(&w, &d, name).await;
+        assert!(chunks.len() > 18, "{} chunks", chunks.len());
+        *wire.held.lock().unwrap() = chunks[1..].to_vec();
+        let file = d.folder.join(name);
+        part(file.clone(), 0, 4096).await.unwrap();
+        eventually("the engine at its bound", || async {
+            wire.waiting.load(SeqCst) >= 16
+        })
+        .await;
+        let new = d.folder.join("new.txt");
+        in_drive("gone", move || {
+            if name == "deleted.bin" {
+                std::fs::remove_file(file).unwrap();
+            } else {
+                std::fs::rename(new, file).unwrap();
+            }
+        })
+        .await;
+        // Those in flight go on; the rest stay held, were they asked for.
+        wire.held
+            .lock()
+            .unwrap()
+            .retain(|c| chunks[17..].contains(c));
+        // Another file's chunks are queued behind them.
+        let after = d.folder.join(after);
+        in_drive("the next read", move || std::fs::read(after).unwrap()).await;
+        eventually("none of them waits", || async {
+            wire.waiting.load(SeqCst) == 0
+        })
+        .await;
+    }
+}
+
+/// A download that stalls after part of it landed drops that part: still a
+/// placeholder, with no data and the times it had.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_download_drops_what_landed() {
+    use std::os::unix::fs::MetadataExt;
+    if !fuse() {
+        return;
+    }
+    let content = noise(6 * 1024 * 1024);
+    let (w, wire, _s, mut d) = a_drive_of(&[("a.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "a.bin").await;
+    d.stop().await;
+    d.stall = Some(std::time::Duration::from_secs(5));
+    d.restart();
+    d.arrives("a.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let (file, backing) = (d.folder.join("a.bin"), d.backing().join("a.bin"));
+    let modified = std::fs::metadata(&backing).unwrap().mtime();
+    assert_eq!(part(file.clone(), 0, 4096).await.unwrap(), content[..4096]);
+    let end = file.clone();
+    let failed = in_drive("the end read", move || {
+        let file = std::fs::File::open(end).unwrap();
+        std::os::unix::fs::FileExt::read_at(&file, &mut [0; 4096], 6 * 1024 * 1024 - 4096).is_err()
+    })
+    .await;
+    assert!(failed);
+    let m = std::fs::metadata(&backing).unwrap();
+    assert!(is_placeholder(&backing));
+    assert!(m.blocks() * 512 < 64 * 1024, "{} blocks", m.blocks());
+    assert_eq!(m.mtime(), modified);
+    wire.held.lock().unwrap().clear();
+    assert_eq!(part(file, 0, 4096).await.unwrap(), content[..4096]);
+    downloaded(&backing).await;
+}
+
+/// A placeholder resized is downloaded first: what is kept is its content, not
+/// zeros.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resized_placeholder_keeps_its_content() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(6 * 1024 * 1024);
+    let (_w, _wire, s, d) = a_drive_of(&[("a.bin", &content)]).await;
+    let file = d.folder.join("a.bin");
+    let kept = content.len() - 10;
+    // By its path: an open to write would wait for the download by itself.
+    let resized = in_drive("resized", move || {
+        std::process::Command::new("perl")
+            .args(["-e", "truncate($ARGV[0], $ARGV[1]) or die $!"])
+            .arg(file)
+            .arg(kept.to_string())
+            .status()
+            .unwrap()
+    })
+    .await;
+    assert!(resized.success());
+    eventually("the shorter file synced", || async {
+        std::fs::metadata(s.path("a.bin")).is_ok_and(|m| m.len() == kept as u64)
+    })
+    .await;
+    assert!(std::fs::read(s.path("a.bin")).unwrap() == content[..kept]);
+}
+
+/// A file whose program read a part and closed it is downloaded whole all
+/// the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_in_part_is_downloaded_whole() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, _s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let backing = d.backing().join("big.bin");
+    let start = part(d.folder.join("big.bin"), 0, 4096).await.unwrap();
+    assert_eq!(start, content[..4096]);
+    assert!(is_placeholder(&backing), "closed with most of it to come");
+    wire.held.lock().unwrap().clear();
+    downloaded(&backing).await;
+    assert!(std::fs::read(&backing).unwrap() == content);
+}
+
+/// A sync root an older version registered, for whole files, takes this
+/// one's parts at the next start, its placeholders kept.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_root_registered_for_whole_files_is_switched() {
+    use theca::drive::cloud;
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, s, mut d) = a_drive_of(&[("big.bin", &content)]).await;
+    d.stop().await;
+    let drives = d.folder.parent().unwrap();
+    cloud::register_with(&d.state(), drives, cloud_filter::root::HydrationType::Full).unwrap();
+    d.restart();
+    s.write("later.txt", "arrived");
+    w.converge(&[&s]).await;
+    let later = d.backing().join("later.txt");
+    eventually("served again", || async { is_placeholder(&later) }).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[..chunks.len() - 1].to_vec();
+    let end = part(d.folder.join("big.bin"), BIG - 4096, 4096)
+        .await
+        .unwrap();
+    assert_eq!(end, content[BIG - 4096..]);
+    wire.held.lock().unwrap().clear();
+    downloaded(&d.backing().join("big.bin")).await;
+}
+
+/// A placeholder opened to be written waits for the whole file, then takes
+/// the write, which syncs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waits_for_the_whole_file() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let file = d.folder.join("big.bin");
+    let write = {
+        let file = file.clone();
+        tokio::spawn(in_drive("opened to be written", move || {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.write_all_at(b"edited", 0).unwrap();
+        }))
+    };
+    eventually("its download under way", || async {
+        wire.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    assert_eq!(part(file, 0, 6).await.unwrap(), content[..6]);
+    assert!(!write.is_finished(), "opened before the file was whole");
+    wire.held.lock().unwrap().clear();
+    write.await.unwrap();
+    let mut edited = content.clone();
+    edited[..6].copy_from_slice(b"edited");
+    eventually("the edit synced", || async {
+        std::fs::read(s.path("big.bin")).is_ok_and(|c| c == edited)
+    })
+    .await;
+}
+
+/// A file emptied while it downloads: the download goes, nothing more of it
+/// is written, and the read that waited finds the end of the file.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn emptying_a_downloading_file_cancels_its_download() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let (file, backing) = (d.folder.join("big.bin"), d.backing().join("big.bin"));
+    assert_eq!(part(file.clone(), 0, 4096).await.unwrap(), content[..4096]);
+    let parked = part(file.clone(), BIG - 4096, 4096);
+    eventually("its download under way", || async {
+        wire.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    let emptied = file.clone();
+    in_drive("emptied", move || std::fs::File::create(emptied).map(drop))
+        .await
+        .unwrap();
+    assert_eq!(parked.await.unwrap(), b"");
+    wire.held.lock().unwrap().clear();
+    eventually("the empty file synced", || async {
+        std::fs::metadata(s.path("big.bin")).is_ok_and(|m| m.len() == 0)
+    })
+    .await;
+    assert!(!is_placeholder(&backing));
+    assert_eq!(std::fs::metadata(&backing).unwrap().len(), 0);
+}
+
+/// Renamed or deleted while they download: the one lands whole under its new
+/// name, the other's download goes, and both changes sync.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_and_a_delete_go_through_a_download() {
+    if !fuse() {
+        return;
+    }
+    // Few chunks: what is held of both together stays under the engine's 16
+    // in flight, or the second file's first chunk would wait for them.
+    let a = noise(6 * 1024 * 1024);
+    let b: Vec<u8> = a.iter().rev().copied().collect();
+    let (w, wire, s, d) = a_drive_of(&[("a.bin", &a), ("b.bin", &b)]).await;
+    let mut held = chunk_requests(&w, &d, "a.bin").await.split_off(1);
+    held.extend(chunk_requests(&w, &d, "b.bin").await.split_off(1));
+    *wire.held.lock().unwrap() = held;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    assert_eq!(
+        part(folder.join("a.bin"), 0, 4096).await.unwrap(),
+        a[..4096]
+    );
+    assert_eq!(
+        part(folder.join("b.bin"), 0, 4096).await.unwrap(),
+        b[..4096]
+    );
+    // Held open, a read of what isn't there waiting.
+    let parked = {
+        use std::os::unix::fs::FileExt;
+        let path = folder.join("b.bin");
+        let file = in_drive("b.bin opened", move || std::fs::File::open(path).unwrap()).await;
+        tokio::spawn(in_drive("b.bin's end read", move || {
+            file.read_at(&mut [0; 4096], (BIG / 8) as u64).is_err()
+        }))
+    };
+    let (from, to, gone) = (
+        folder.join("a.bin"),
+        folder.join("c.bin"),
+        folder.join("b.bin"),
+    );
+    in_drive("renamed and deleted", move || {
+        std::fs::rename(from, to).unwrap();
+        std::fs::remove_file(gone).unwrap();
+    })
+    .await;
+    assert!(parked.await.unwrap(), "its download went with it");
+    wire.held.lock().unwrap().clear();
+    downloaded(&backing.join("c.bin")).await;
+    assert!(std::fs::read(backing.join("c.bin")).unwrap() == a);
+    eventually("the rename and the delete synced", || async {
+        std::fs::read(s.path("c.bin")).is_ok_and(|c| c == a)
+            && !s.path("a.bin").exists()
+            && !s.path("b.bin").exists()
+    })
+    .await;
+    assert!(!backing.join("b.bin").exists());
+    // Its download gave it back under its new name: a change evicts it.
+    s.write("c.bin", "changed on the server");
+    eventually("evicted for the server's change", || async {
+        is_placeholder(&backing.join("c.bin"))
+    })
+    .await;
+}
+
+/// A round leaves a file that downloads; its turn comes once it has landed.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_leaves_a_downloading_file() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let (file, backing) = (d.folder.join("big.bin"), d.backing().join("big.bin"));
+    assert_eq!(part(file.clone(), 0, 4096).await.unwrap(), content[..4096]);
+    // Not `converge`: it downloads the library, the held chunks with it.
+    let version = || {
+        let entries = s.state().entries(s.pair().id).unwrap();
+        entries
+            .into_iter()
+            .find(|e| e.name == "big.bin")
+            .unwrap()
+            .version
+    };
+    let before = version();
+    s.write("big.bin", "changed on the server");
+    eventually("the change uploaded", || async { version() != before }).await;
+    s.write("after.txt", "a later round");
+    eventually("a round past the change", || async {
+        d.backing().join("after.txt").exists()
+    })
+    .await;
+    assert_eq!(
+        std::fs::metadata(&backing).unwrap().len(),
+        BIG as u64,
+        "replaced under its download"
+    );
+    wire.held.lock().unwrap().clear();
+    eventually("evicted for the change once landed", || async {
+        is_placeholder(&backing) && std::fs::metadata(&backing).is_ok_and(|m| m.len() == 21)
+    })
+    .await;
+}
+
+/// A hundred placeholders opened and read at once: no thread for each, and
+/// every read answers (theca/computer#51).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_files_at_once_take_no_thread_each() {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    if !fuse() {
+        return;
+    }
+    let names: Vec<String> = (0..100).map(|i| format!("{i:03}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+    let (w, wire, _s, d) = a_drive_of(&files).await;
+    let mut held = Vec::new();
+    for name in &names {
+        held.extend(chunk_requests(&w, &d, name).await);
+    }
+    *wire.held.lock().unwrap() = held;
+    let (opened, mut opens) = tokio::sync::mpsc::unbounded_channel();
+    let reads: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let (path, opened) = (d.folder.join(name), opened.clone());
+            tokio::spawn(in_drive("a file opened and read", move || {
+                let mut file = std::fs::File::open(path).unwrap();
+                opened.send(()).unwrap();
+                let mut content = String::new();
+                file.read_to_string(&mut content).unwrap();
+                content
+            }))
+        })
+        .collect();
+    // Every open answers while nothing has landed.
+    for _ in &names {
+        opens.recv().await.unwrap();
+    }
+    eventually("the engine at its bound", || async {
+        wire.waiting.load(Ordering::SeqCst) >= 16
+    })
+    .await;
+    let daemon = command_of(d.script_pid().unwrap(), "theca");
+    let threads = std::fs::read_dir(format!("/proc/{daemon}/task"))
+        .unwrap()
+        .count();
+    assert!(threads < 60, "{threads} threads");
+    assert!(wire.waiting.load(Ordering::SeqCst) <= 16);
+    wire.held.lock().unwrap().clear();
+    for (name, read) in names.iter().zip(reads) {
+        assert_eq!(read.await.unwrap(), *name);
+    }
+}
+
+/// The times the mount shows for a file: its mtime and ctime.
+#[cfg(target_os = "linux")]
+async fn times(path: std::path::PathBuf) -> ((i64, i64), (i64, i64)) {
+    use std::os::unix::fs::MetadataExt;
+    in_drive("its times read", move || {
+        // Past what the kernel holds them for (`TTL`, a second).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let m = std::fs::metadata(path).unwrap();
+        ((m.mtime(), m.mtime_nsec()), (m.ctime(), m.ctime_nsec()))
+    })
+    .await
+}
+
+/// `tar` of a folder of placeholders says nothing: downloading a file, and
+/// freeing it, don't make it look changed (theca/computer#193).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn downloading_a_file_doesnt_make_it_look_changed() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    for i in 0..5 {
+        s.write(&format!("d/{i}.txt"), "content");
+    }
+    w.converge(&[&s]).await;
+    let d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async { listed(&folder).await.len() == 6 }).await;
+    let file = folder.join("d/0.txt");
+    let before = times(file.clone()).await;
+    let out = tempfile::tempdir().unwrap();
+    let (from, to) = (folder.join("d"), out.path().join("d.tar"));
+    let tar = in_drive("tar", move || {
+        std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(to)
+            .arg("-C")
+            .arg(from)
+            .arg(".")
+            .output()
+            .unwrap()
+    })
+    .await;
+    assert_eq!(String::from_utf8_lossy(&tar.stderr), "");
+    assert!(tar.status.success());
+    downloaded(&backing.join("d/0.txt")).await;
+    assert_eq!(times(file.clone()).await, before, "downloaded");
+
+    theca::ops::free(&d.state(), &file).unwrap();
+    eventually("freed", || async {
+        is_placeholder(&backing.join("d/0.txt"))
+    })
+    .await;
+    assert_eq!(times(file).await, before, "freed");
+}
+
+/// While a file downloads, the mount shows the times it had.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downloading_file_shows_its_times() {
+    if !fuse() {
+        return;
+    }
+    let content = noise(BIG);
+    let (w, wire, _s, d) = a_drive_of(&[("big.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "big.bin").await;
+    *wire.held.lock().unwrap() = chunks[1..].to_vec();
+    let file = d.folder.join("big.bin");
+    let before = times(file.clone()).await;
+    assert_eq!(part(file.clone(), 0, 4096).await.unwrap(), content[..4096]);
+    assert_eq!(times(file).await, before);
+    wire.held.lock().unwrap().clear();
+}
+
+/// A real change still moves the ctime: a write, attributes set, a rename, and
+/// one made to the backing file, as by a Theca that knows nothing of the kept
+/// times.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_change_moves_the_ctime() {
+    use std::os::unix::fs::PermissionsExt;
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    for name in ["write", "chmod", "rename", "behind"] {
+        s.write(name, "content");
+    }
+    w.converge(&[&s]).await;
+    let d = w.drive("drive").await;
+    let (folder, backing) = (d.folder.clone(), d.backing());
+    eventually("listed", || async { listed(&folder).await.len() == 4 }).await;
+    let mut before = std::collections::HashMap::new();
+    for name in ["write", "chmod", "rename", "behind"] {
+        let path = folder.join(name);
+        before.insert(name, times(path.clone()).await.1);
+        in_drive("a file opened", move || std::fs::read(path).unwrap()).await;
+        downloaded(&backing.join(name)).await;
+        assert_eq!(times(folder.join(name)).await.1, before[name], "{name}");
+    }
+    let at = folder.clone();
+    in_drive("changed through the mount", move || {
+        std::fs::write(at.join("write"), "CONTENT").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(at.join("chmod"), mode).unwrap();
+        std::fs::rename(at.join("rename"), at.join("renamed")).unwrap();
+    })
+    .await;
+    std::fs::write(backing.join("behind"), "another").unwrap();
+    for (was, is) in [
+        ("write", "write"),
+        ("chmod", "chmod"),
+        ("rename", "renamed"),
+        ("behind", "behind"),
+    ] {
+        assert!(times(folder.join(is)).await.1 > before[was], "{was}");
+    }
+}
+
+/// A server that sends nothing: a read and a write-open waiting on it fail,
+/// the file stays a placeholder, and the next read starts again
+/// (theca/computer#50).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_lands_nothing_fails() {
+    use std::os::unix::fs::FileExt;
+    if !fuse() {
+        return;
+    }
+    let content = noise(6 * 1024 * 1024);
+    let (w, wire, _s, mut d) = a_drive_of(&[("a.bin", &content)]).await;
+    let chunks = chunk_requests(&w, &d, "a.bin").await;
+    d.stop().await;
+    d.stall = Some(std::time::Duration::from_secs(5));
+    d.restart();
+    d.arrives("a.bin").await;
+    *wire.held.lock().unwrap() = chunks;
+    let (file, backing) = (d.folder.join("a.bin"), d.backing().join("a.bin"));
+    let (read, written) = (file.clone(), file.clone());
+    let read = tokio::spawn(in_drive("read", move || {
+        let file = std::fs::File::open(read).unwrap();
+        file.read_at(&mut [0; 4096], 0)
+            .map_err(|e| e.raw_os_error())
+    }));
+    let write = tokio::spawn(in_drive("opened to be written", move || {
+        let opened = std::fs::File::options().write(true).open(written);
+        opened.map(drop).map_err(|e| e.raw_os_error())
+    }));
+    let eio = Err(Some(rustix::io::Errno::IO.raw_os_error()));
+    assert_eq!(read.await.unwrap().map(drop), eio);
+    assert_eq!(write.await.unwrap(), eio);
+    assert!(is_placeholder(&backing));
+    assert!(
+        d.said().contains("the server sends nothing"),
+        "{}",
+        d.said()
+    );
+    wire.held.lock().unwrap().clear();
+    assert_eq!(part(file, 0, 4096).await.unwrap(), content[..4096]);
+    downloaded(&backing).await;
 }

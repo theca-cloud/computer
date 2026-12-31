@@ -60,8 +60,8 @@ tauri-plugin-opener = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 # core's release, from its public mirror (as CE builds it): no credentials
 # anywhere. Working against an unreleased core: CLAUDE.md.
-theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.9.1" }
-theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.9.1" }
+theca-client = { git = "https://github.com/theca-cloud/core", tag = "1.10.0" }
+theca-common = { git = "https://github.com/theca-cloud/core", tag = "1.10.0" }
 theca-fileprovider = { version = "1.1.0", path = "fileprovider" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "fs", "time", "signal", "sync"] }
@@ -110,6 +110,8 @@ all = { level = "warn", priority = -1 }
 [dev-dependencies]
 # v7: a database name per test.
 uuid = { version = "1.29.0", features = ["v7"] }
+# test-util: a paused clock, for what waits on a timer.
+tokio = { version = "1.54.1", features = ["test-util"] }
 dotenvy = "0.15.7"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres"] }
 fantoccini = { version = "0.22", default-features = false }

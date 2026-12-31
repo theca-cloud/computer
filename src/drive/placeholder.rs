@@ -6,15 +6,99 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{FallocateFlags, XattrFlags};
 
 const ATTRIBUTE: &str = "user.theca.placeholder";
+/// The times the mount shows for a file Theca itself touched (`Shown`).
+const SHOWN: &str = "user.theca.ctime";
+
+/// The ctime a file had before Theca downloaded or evicted it, which the mount
+/// goes on showing: a program that compares it (`tar`) sees no change. With
+/// the size and mtime it was kept for: a file that no longer has both was
+/// changed since (by an older Theca too, which knows nothing of this). Small
+/// enough to stay in the inode beside the mark: a larger one costs every file a
+/// block of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shown {
+    /// Nanoseconds.
+    pub ctime: i64,
+    pub size: u64,
+    /// Nanoseconds.
+    pub mtime: i64,
+}
+
+impl Shown {
+    fn bytes(&self) -> Vec<u8> {
+        [self.ctime, self.size as i64, self.mtime]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect()
+    }
+
+    fn of(bytes: &[u8; 24]) -> Self {
+        let n = |i: usize| i64::from_le_bytes(bytes[i * 8..][..8].try_into().expect("8 bytes"));
+        Shown {
+            ctime: n(0),
+            size: n(1) as u64,
+            mtime: n(2),
+        }
+    }
+}
+
+/// What is kept for the file at `path`.
+pub fn shown(path: &Path) -> Option<Shown> {
+    let mut bytes = [0u8; 24];
+    let len = rustix::fs::lgetxattr(path, SHOWN, &mut bytes).ok()?;
+    (len == bytes.len()).then(|| Shown::of(&bytes))
+}
+
+/// Before `file` is downloaded or evicted: the ctime it shows kept, for its
+/// size and `mtime` (the one it will show again once done). Best effort: without
+/// it, the file only looks changed.
+pub fn keep_shown(file: &File, mtime: i64) {
+    let kept = || -> io::Result<()> {
+        let meta = file.metadata()?;
+        let mut bytes = [0u8; 24];
+        if let Ok(len) = rustix::fs::fgetxattr(file, SHOWN, &mut bytes)
+            && len == bytes.len()
+            && (Shown::of(&bytes).size, Shown::of(&bytes).mtime) == (meta.len(), mtime)
+        {
+            return Ok(());
+        }
+        let now = Shown {
+            ctime: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+            size: meta.len(),
+            mtime,
+        };
+        Ok(rustix::fs::fsetxattr(
+            file,
+            SHOWN,
+            &now.bytes(),
+            XattrFlags::empty(),
+        )?)
+    };
+    if let Err(e) = kept() {
+        tracing::debug!("its ctime not kept: {e}");
+    }
+}
+
+/// The file at `path` is changed without its size or mtime saying so (its
+/// attributes, its name): it shows its own times again.
+pub fn forget_shown(path: &Path) {
+    let _ = rustix::fs::lremovexattr(path, SHOWN);
+}
 
 /// The file at `path` is a placeholder (a link is never one).
 pub fn is(path: &Path) -> bool {
     rustix::fs::lgetxattr_query(path, ATTRIBUTE).is_ok()
+}
+
+/// The open `file` is marked a placeholder.
+pub fn is_marked(file: &File) -> bool {
+    rustix::fs::fgetxattr(file, ATTRIBUTE, &mut [0u8; 1]).is_ok()
 }
 
 /// Makes a new file (a part file, before it is renamed in) a placeholder of
@@ -56,6 +140,7 @@ fn mark(file: &File) -> io::Result<()> {
 pub fn evict(path: &Path) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
     let meta = file.metadata()?;
+    keep_shown(&file, crate::local::mtime(&meta));
     mark(&file)?;
     crate::crash_point("evicted-marked");
     rustix::fs::fallocate(
@@ -71,7 +156,6 @@ pub fn evict(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::unix::fs::MetadataExt;
 
     use super::*;
 

@@ -1112,7 +1112,7 @@ impl<'a> Executor<'a> {
         });
         let fetched: Vec<_> = jobs
             .iter()
-            .map(|(sink, node, state, _)| downloader.submit(*node, state.version, sink))
+            .map(|(sink, node, state, _)| downloader.submit(*node, state.version, sink, None))
             .collect();
         drop(downloader);
         let (_, results) = futures::join!(run, futures::future::join_all(fetched));
@@ -1180,40 +1180,19 @@ impl<'a> Executor<'a> {
     }
 }
 
-/// A drive's file fetched now, beside rounds (opened through the mount as a
-/// placeholder): its entry's version lands as a download does, only over
-/// the placeholder, its mtime kept, and is recorded. The caller holds the
-/// file (`Busy`), so no round acts on it meanwhile.
-pub async fn fetch(
-    client: &Client,
-    state: &State,
-    pair: &Pair,
-    entry: Entry,
-    target: &Path,
-    cancel: &Cancel,
-) -> Result<Entry, Error> {
-    let expected = Some((entry.size, entry.mtime, entry.file_id.clone()));
-    let modified = Some(DateTime::<Utc>::from_timestamp_nanos(entry.mtime));
-    let (node, version) = (entry.node, entry.version);
-    let record = Record {
-        state,
-        pair: pair.id,
-        entry,
-        path: None,
-        settle: false,
-    };
-    let sink = SyncSink::new(pair, record, target, expected, modified);
-    let options = DownloadOptions::default();
-    let (downloader, run) = Downloader::new(client, &options, cancel, |_| {});
-    let fetched = downloader.submit(node, version, &sink);
-    drop(downloader);
-    let (_, result) = futures::join!(run, fetched);
-    result?;
-    sink.done
-        .lock()
-        .ok()
-        .and_then(|d| d.clone())
-        .ok_or_else(|| Error::Io(io::Error::other("fetched, not recorded")))
+/// A drive's file downloaded into its placeholder, beside rounds, recorded:
+/// its entry as it stands (the file is the one it had), its path's notices
+/// cleared.
+#[cfg(target_os = "linux")]
+pub fn landed(state: &State, pair: &Pair, node: Uuid, path: &str) -> io::Result<()> {
+    if let Some(entry) = state.entry(pair.id, node).map_err(io::Error::other)? {
+        state
+            .synced(pair.id, &entry, None, &[])
+            .map_err(io::Error::other)?;
+    }
+    crate::crash_point("downloaded");
+    tracing::info!(path, "downloaded");
+    Ok(())
 }
 
 /// A drive's placeholder, which holds nothing to lose (Linux; Windows' come
