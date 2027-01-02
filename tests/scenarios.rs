@@ -1374,3 +1374,17 @@ async fn own_call(expected: bool) -> Option<(World, Device)> {
     eventually("its own call said", || async { a.called_its_own_drive() }).await;
     Some((w, a))
 }
+
+/// A compressible file of a pair is stored as zstd, and comes back identical
+/// in another computer's (theca/core#84).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressible_file_is_stored_as_zstd() {
+    let w = world().await;
+    let a = w.device("a").await;
+    let b = w.device("b").await;
+    let text = "Theca stores files as chunks. ".repeat(1000);
+    a.write("notes.txt", &text);
+    w.converge(&[&a, &b]).await;
+    assert_eq!(std::fs::read_to_string(b.path("notes.txt")).unwrap(), text);
+    w.assert_stored_as_zstd(&a, "notes.txt").await;
+}

@@ -1355,6 +1355,33 @@ async fn the_drive_doesnt_show_its_marker() {
     assert_eq!(lookup.unwrap_err(), std::io::ErrorKind::NotFound);
 }
 
+/// A drive's file stored as zstd opens with its content (theca/core#84).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_opens_a_zstd_file() {
+    if !fuse() {
+        return;
+    }
+    let w = world().await;
+    let s = w.device("sync").await;
+    let text = "Theca stores files as chunks. ".repeat(1000);
+    s.write("a.txt", &text);
+    w.converge(&[&s]).await;
+    w.assert_stored_as_zstd(&s, "a.txt").await;
+    let mut d = w.drive("drive").await;
+    let folder = d.folder.clone();
+    eventually("listed", || async {
+        listed(&folder).await.contains("a.txt")
+    })
+    .await;
+    let a = folder.join("a.txt");
+    let opened = in_drive("a.txt opened", move || std::fs::read_to_string(a))
+        .await
+        .unwrap();
+    assert_eq!(opened, text);
+    d.stop().await;
+}
+
 /// A drive removed doesn't hand its marker back as an edit not uploaded.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]

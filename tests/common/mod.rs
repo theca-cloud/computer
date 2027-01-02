@@ -1194,6 +1194,34 @@ impl World {
         Some(tree)
     }
 
+    /// The file `name` of a device's pair is on the server in zstd chunks.
+    pub async fn assert_stored_as_zstd(&self, device: &Device, name: &str) {
+        let entry = device
+            .state()
+            .entries(device.pair().id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == name)
+            .unwrap();
+        let manifest = self
+            .admin
+            .manifests(&[api::DownloadFile {
+                file: entry.node,
+                version: None,
+            }])
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert!(!manifest.chunks.is_empty());
+        for chunk in manifest.chunks {
+            assert_eq!(
+                chunk.compression,
+                theca_common::compression::Compression::Zstd
+            );
+        }
+    }
+
     /// Waits until every device's folder holds what the library holds.
     pub async fn converge(&self, devices: &[&Device]) {
         self.converge_on(&self.library, devices).await;
